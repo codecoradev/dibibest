@@ -214,21 +214,51 @@ fn handle(
                     "properties": {
                         "source": { "type": "string", "description": "Schema source text (DBML, SQL DDL or Prisma schema)" },
                         "from": { "type": "string", "description": "Source format id; auto-detected when omitted", "enum": ["dbml", "sql", "sql:mysql", "sql:sqlite", "prisma", "erdjson"] },
-                        "to": { "type": "string", "description": "Target format id", "enum": ["dbml", "sql", "sql:mysql", "sql:sqlite", "prisma", "erdjson"] }
+                        "to": { "type": "string", "description": "Target format id", "enum": ["dbml", "sql", "sql:mysql", "sql:sqlite", "prisma", "erdjson"] },
+                        "fidelity_detail": { "type": "string", "description": "Fidelity granularity: summary (default, one line per category) or full (also lists every dropped item)", "enum": ["summary", "full"] }
                     },
                     "required": ["source", "to"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "output": { "type": "string" },
+                        "fidelity": { "type": "object" }
+                    },
+                    "required": ["output", "fidelity"]
                 }
             },
             {
                 "name": "render_diagram",
                 "title": "Render the ERD as SVG",
-                "description": "Draw the entity-relationship diagram of a schema as a standalone SVG image (tables, columns with PK/FK, relations). Returns the SVG markup; save it as a .svg file or embed it.",
+                "description": "Draw the entity-relationship diagram of a schema as a standalone SVG image (tables, columns with PK/FK, relations). Returns the SVG markup plus an image content block; save it as a .svg file or embed it.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "source": { "type": "string", "description": "Schema source text (DBML, SQL DDL, Prisma schema or ERD-JSON)" },
                         "from": { "type": "string", "description": "Source format id; auto-detected when omitted", "enum": ["dbml", "sql", "sql:mysql", "sql:sqlite", "prisma", "erdjson"] },
                         "theme": { "type": "string", "description": "Colour scheme (default dark)", "enum": ["dark", "light"] }
+                    },
+                    "required": ["source"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "svg": { "type": "string" },
+                        "width": { "type": "number" },
+                        "height": { "type": "number" }
+                    },
+                    "required": ["svg", "width", "height"]
+                }
+            },
+            {
+                "name": "detect_format",
+                "title": "Detect the format of a schema",
+                "description": "Ask which format a schema is written in (dbml, sql, sql:mysql, sql:sqlite, prisma, erdjson) without converting. 'certain' = structural match; 'heuristic' = best guess. Undetectable input is a tool error with a hint to pass an explicit `from`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source": { "type": "string", "description": "Schema source text to identify" }
                     },
                     "required": ["source"]
                 }
@@ -345,6 +375,31 @@ fn tool_call(name: &str, args: &Value, registry: &Registry) -> Value {
         "list_formats" => {
             json!({ "content": [{ "type": "text", "text": registry.ids().join("\n") }] })
         }
+        "detect_format" => {
+            let src = args.get("source").and_then(|s| s.as_str()).unwrap_or("");
+            match detect_format(src) {
+                Some(id) => {
+                    // Structural markers (Project/Table/Ref keywords, CREATE
+                    // TABLE, model+datasource, nodes+edges) are certain; the
+                    // fallback branches of the heuristics are best guesses.
+                    let confidence = if is_structural_match(id, src) {
+                        "certain"
+                    } else {
+                        "heuristic"
+                    };
+                    let text = format!("{id} ({confidence})");
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": { "format": id, "confidence": confidence },
+                        "isError": false
+                    })
+                }
+                None => json!({
+                    "content": [{ "type": "text", "text": "error[undetectable]: could not detect source format from the input; pass an explicit `from` (one of: dbml, sql, sql:mysql, sql:sqlite, prisma, erdjson) or `to` with `list_formats`" }],
+                    "isError": true
+                }),
+            }
+        }
         "render_diagram" => {
             let src = args.get("source").and_then(|s| s.as_str()).unwrap_or("");
             let from = args.get("from").and_then(|s| s.as_str());
@@ -360,11 +415,18 @@ fn tool_call(name: &str, args: &Value, registry: &Registry) -> Value {
                 ..Default::default()
             };
             match render_source(src, from, &opts) {
-                Ok(svg) => json!({
-                    "content": [{ "type": "text", "text": svg.svg }],
-                    "structuredContent": svg,
-                    "isError": false
-                }),
+                Ok(svg) => {
+                    let structured = serde_json::to_value(&svg).unwrap_or(Value::Null);
+                    let image = svg_to_image_content(&svg.svg);
+                    json!({
+                        "content": [
+                            { "type": "text", "text": svg.svg },
+                            image,
+                        ],
+                        "structuredContent": structured,
+                        "isError": false
+                    })
+                }
                 Err(e) => json!({
                     "content": [{ "type": "text", "text": format!("error[{}]: {e}", e.code()) }],
                     "isError": true
@@ -373,8 +435,20 @@ fn tool_call(name: &str, args: &Value, registry: &Registry) -> Value {
         }
         "convert_schema" => {
             let src = args.get("source").and_then(|s| s.as_str()).unwrap_or("");
+            if let Err(message) = validate_format_args(args, registry) {
+                return tool_error(&message);
+            }
             let to = args.get("to").and_then(|s| s.as_str()).unwrap_or("");
             let to_id = FormatId::new(to);
+            let detail = match args.get("fidelity_detail").and_then(|s| s.as_str()) {
+                None | Some("summary") => FidelityDetail::Summary,
+                Some("full") => FidelityDetail::Full,
+                Some(other) => {
+                    return tool_error(&format!(
+                        "error[invalid-argument]: fidelity_detail must be \"summary\" or \"full\" (got {other:?})"
+                    ));
+                }
+            };
             let result = match args.get("from").and_then(|s| s.as_str()) {
                 Some(from) => registry.convert_explicit(src, &FormatId::new(from), &to_id),
                 None => match detect_format(src) {
@@ -386,17 +460,24 @@ fn tool_call(name: &str, args: &Value, registry: &Registry) -> Value {
             };
             match result {
                 Ok(c) => {
+                    let mut text = format!(
+                        "{}\n\n-- fidelity --\ntables {}/{}  columns {}/{}  refs {}/{}  indexes {}/{}  round-trip: {}",
+                        c.output,
+                        c.fidelity.tables.kept, c.fidelity.tables.total,
+                        c.fidelity.columns.kept, c.fidelity.columns.total,
+                        c.fidelity.refs.kept, c.fidelity.refs.total,
+                        c.fidelity.indexes.kept, c.fidelity.indexes.total,
+                        if c.fidelity.idempotent { "lossless" } else { "NOT idempotent" }
+                    );
+                    if detail == FidelityDetail::Full && !c.fidelity.dropped.is_empty() {
+                        text.push_str("\n\n-- dropped --");
+                        for item in &c.fidelity.dropped {
+                            text.push('\n');
+                            text.push_str(item);
+                        }
+                    }
                     let mut resp = json!({
-                        "content": [{
-                            "type": "text",
-                            "text": format!("{}\n\n-- fidelity --\ntables {}/{}  columns {}/{}  refs {}/{}  indexes {}/{}  round-trip: {}",
-                                c.output,
-                                c.fidelity.tables.kept, c.fidelity.tables.total,
-                                c.fidelity.columns.kept, c.fidelity.columns.total,
-                                c.fidelity.refs.kept, c.fidelity.refs.total,
-                                c.fidelity.indexes.kept, c.fidelity.indexes.total,
-                                if c.fidelity.idempotent { "lossless" } else { "NOT idempotent" }),
-                        }],
+                        "content": [{ "type": "text", "text": text }],
                         "isError": false
                     });
                     if let Some(obj) = resp.as_object_mut() {
@@ -407,14 +488,128 @@ fn tool_call(name: &str, args: &Value, registry: &Registry) -> Value {
                     }
                     resp
                 }
-                Err(e) => json!({
-                    "content": [{ "type": "text", "text": format!("error[{}]: {e}", e.code()) }],
-                    "isError": true
-                }),
+                Err(e) => tool_error(&format!("error[{}]: {e}", e.code())),
             }
         }
         other => {
             json!({ "content": [{ "type": "text", "text": format!("unknown tool: {other}") }], "isError": true })
         }
     }
+}
+
+/// Granularity of the fidelity rendering in `convert_schema` results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FidelityDetail {
+    /// One line per category: tables/columns/refs/indexes kept/total.
+    Summary,
+    /// Additionally lists every dropped item recorded by the fidelity report.
+    Full,
+}
+
+/// Tool-level failure: an `isError: true` result with a stable error code
+/// prefix (see `docs/mcp-errors.md`), not a JSON-RPC error.
+fn tool_error(message: &str) -> Value {
+    json!({ "content": [{ "type": "text", "text": message }], "isError": true })
+}
+
+/// Validate `from` / `to` arguments against the registry; `error[unknown-format]`
+/// with the valid ids and the nearest known id on a typo.
+fn validate_format_args(args: &Value, registry: &Registry) -> Result<(), String> {
+    for key in ["from", "to"] {
+        if let Some(id) = args.get(key).and_then(|v| v.as_str()) {
+            if !id.is_empty() && registry.codec(&FormatId::new(id)).is_err() {
+                return Err(unknown_format_error(id, registry));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stable `error[unknown-format]` message: the invalid id, the valid ids and
+/// the nearest known id (typo hint), or an actionable absence note.
+fn unknown_format_error(id: &str, registry: &Registry) -> String {
+    let ids = registry.ids();
+    let nearest = ids
+        .iter()
+        .map(|known| (edit_distance(id, known), known.as_str()))
+        .min()
+        .filter(|(distance, _)| *distance <= (id.len() / 2).max(1));
+    let hint = match nearest {
+        Some((distance, known)) => format!("did you mean `{known}`? (edit distance {distance})"),
+        None => "no similar format id; pick one from the list".to_string(),
+    };
+    format!(
+        "error[unknown-format]: unknown format id `{id}`; valid ids: {} ; {hint}",
+        ids.join(", ")
+    )
+}
+
+/// Plain Levenshtein distance, capped loop-free — format ids are short
+/// (< 12 chars), so the O(m·n) table is fine.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            cur[j] = (prev[j] + 1)
+                .min(cur[j - 1] + 1)
+                .min(prev[j - 1] + usize::from(a[i - 1] != b[j - 1]));
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// `true` when `detect_format`'s match rests on a structural marker of the
+/// returned format id rather than a weaker substring heuristic.
+fn is_structural_match(id: &str, src: &str) -> bool {
+    let t = src.trim_start();
+    let head: String = t.chars().take(4096).collect();
+    let head = head.to_ascii_uppercase();
+    match id {
+        // A JSON object carrying nodes+edges keys is the ERD-JSON contract itself.
+        "erdjson" => t.starts_with('{') && t.contains("\"nodes\"") && t.contains("\"edges\""),
+        "dbml" => t.starts_with("Project ") || t.starts_with("Table ") || t.starts_with("Enum "),
+        "sql" => head.contains("CREATE TABLE") || head.contains("CREATE INDEX"),
+        "prisma" => t.contains("model ") && t.contains('{') && t.contains("datasource"),
+        _ => false,
+    }
+}
+
+/// Minimal standard-base64 encoder (no external dependency): 3 bytes -> 4
+/// chars, `=` padding.
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// MCP image content block for an SVG document: the bytes base64-encoded.
+fn svg_to_image_content(svg: &str) -> Value {
+    json!({
+        "type": "image",
+        "data": base64_encode(svg.as_bytes()),
+        "mimeType": "image/svg+xml",
+    })
 }
