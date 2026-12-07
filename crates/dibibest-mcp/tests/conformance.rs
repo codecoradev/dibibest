@@ -742,3 +742,27 @@ fn prompts_get_unknown_name_is_invalid_params_and_server_survives() {
         .contains("nope"));
     assert_eq!(lines[1]["id"], 2, "server survives the error");
 }
+
+#[test]
+fn version_flag_prints_version_and_exits() {
+    let out = Command::new(env!("CARGO_BIN_EXE_dibibest-mcp"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        stdout,
+        format!("dibibest-mcp {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn unknown_argument_is_refused_with_exit_code_2() {
+    let out = Command::new(env!("CARGO_BIN_EXE_dibibest-mcp"))
+        .arg("--nope")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!String::from_utf8(out.stderr).unwrap().is_empty());
+}
