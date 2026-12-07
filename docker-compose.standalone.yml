@@ -1,0 +1,66 @@
+# PLAIN compose: the dibibest container alone — no reverse proxy, bind folders instead of volumes.
+# For a machine where TLS and the public hostname are handled elsewhere (Cloudflare tunnel, an external
+# proxy on the host, or plain HTTP on a private network), and state should be visible as plain folders.
+#
+#   mkdir -p data backups && sudo chown -R 10001:10001 data backups
+#   $EDITOR .env   # set DIBIBEST_PUBLIC_URL, DIBIBEST_OIDC_ISSUER, DIBIBEST_OIDC_CLIENT_ID,
+#                  # DIBIBEST_OIDC_CLIENT_SECRET, DIBIBEST_SESSION_SECRET (see docs/deploy.md)
+#   docker compose -f docker-compose.standalone.yml up -d
+#   docker compose -f docker-compose.standalone.yml logs -f dibibest
+#
+# ONE INSTANCE, ALWAYS: deploys recreate (stop the old container before the new one starts). Never --scale,
+# never a rolling/start-first update — two server processes on one data directory must not overlap (the
+# second is refused by the lock file and exits).
+#
+# BIND FOLDERS on purpose (data/ and backups/ next to this file): fine on a Linux host. The Traefik example
+# (docker-compose.yml) keeps the database on a NAMED volume because SQLite in WAL mode lost data on a Docker
+# Desktop (macOS) bind mount once — do not carry this file to Docker Desktop; keep the database in a volume there.
+# Both directories must be writable by uid 10001 (the user inside the image) or the server refuses to start.
+
+services:
+  dibibest:
+    image: ghcr.io/codecoradev/dibibest:develop # pin a sha-<7 characters> tag for a fixed deploy; `develop` moves
+    # build: .                                  # alternative: build from this checkout instead of pulling
+    container_name: dibibest
+    restart: unless-stopped
+
+    # The shutdown waits up to DIBIBEST_SHUTDOWN_GRACE_SECS (20 by default) for requests in flight, then flushes
+    # the store. Docker must wait longer than that before it kills the process.
+    stop_grace_period: 30s
+    stop_signal: SIGTERM
+
+    # Secrets and per-site values live in `.env` (not committed): DIBIBEST_PUBLIC_URL, DIBIBEST_OIDC_ISSUER,
+    # DIBIBEST_OIDC_CLIENT_ID, DIBIBEST_OIDC_CLIENT_SECRET, DIBIBEST_SESSION_SECRET. A blank value counts as unset.
+    env_file:
+      - path: .env
+        required: false # without it the server runs with no sign-in and no MCP
+
+    # Not secret, safe to keep in this file. The image already sets ADDR, DATA_DIR and WEB_DIR.
+    environment:
+      DIBIBEST_TRUSTED_PROXIES: "0" # no proxy in front. "1" when the only thing in front is Cloudflare itself.
+      DIBIBEST_SHUTDOWN_GRACE_SECS: "20"
+      # Scheduled backups into the host folder mounted below. Remove these three lines to have none.
+      DIBIBEST_BACKUP_DIR: /backup
+      DIBIBEST_BACKUP_INTERVAL_HOURS: "24"
+      DIBIBEST_BACKUP_KEEP: "7"
+      # DIBIBEST_RATE_PER_MINUTE: "600"
+      # DIBIBEST_MAX_BODY_BYTES: "1048576"
+      # RUST_LOG: info
+
+    # Loopback only, so the database-shaped service is not reachable from the network by accident. Expose it
+    # (e.g. "8080:8080") only when TLS or a firewall in front of it is the thing making that safe.
+    ports:
+      - "127.0.0.1:8080:8080"
+
+    volumes:
+      - ./data:/data      # the SQLite database and the single-writer lock file
+      - ./backups:/backup # backups of the database; must NOT be inside the folder it protects
+
+    # Liveness; the image has the same check. It is repeated here so that this file shows what Docker looks at.
+    # The port falls back to 8080 when DIBIBEST_ADDR is somehow unset, so the probe can never hit an empty port.
+    healthcheck:
+      test: ["CMD-SHELL", 'port=$${DIBIBEST_ADDR##*:}; wget -q -O /dev/null "http://127.0.0.1:$${port:-8080}/healthz" || exit 1']
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
