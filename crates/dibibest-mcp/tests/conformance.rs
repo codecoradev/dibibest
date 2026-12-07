@@ -48,6 +48,49 @@ fn initialize_handshake() {
 }
 
 #[test]
+fn ping_with_id_returns_empty_result() {
+    let r = one("ping", json!({}));
+    assert_eq!(r["jsonrpc"], "2.0");
+    assert_eq!(r["id"], 1);
+    assert_eq!(r["result"], json!({}));
+    assert!(r.get("error").is_none(), "ping must not error (-32601)");
+}
+
+#[test]
+fn ping_notification_gets_no_reply() {
+    let replies = session(&[
+        json!({ "jsonrpc": "2.0", "method": "ping" }),
+        call(2, "tools/list", json!({})),
+    ]);
+    assert_eq!(replies.len(), 1, "ping notification must produce no reply");
+    assert_eq!(replies[0]["id"], 2);
+}
+
+#[test]
+fn initialize_echoes_each_supported_protocol_version() {
+    for requested in ["2025-11-25", "2025-06-18", "2025-03-26"] {
+        let r = one("initialize", json!({ "protocolVersion": requested }));
+        assert_eq!(
+            r["result"]["protocolVersion"], requested,
+            "supported version must be echoed"
+        );
+    }
+}
+
+#[test]
+fn initialize_falls_back_to_2025_06_18_for_unknown_or_absent_version() {
+    for requested in ["1999-01-01", "", "not-a-date", "{}", "42"] {
+        let r = one("initialize", json!({ "protocolVersion": requested }));
+        assert_eq!(
+            r["result"]["protocolVersion"], "2025-06-18",
+            "unknown version ({requested}) must fall back"
+        );
+    }
+    let r = one("initialize", json!({}));
+    assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+}
+
+#[test]
 fn tools_list_shape() {
     let r = one("tools/list", json!({}));
     let tools = r["result"]["tools"].as_array().unwrap();
