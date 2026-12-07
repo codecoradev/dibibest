@@ -10,6 +10,10 @@ export type Env = {
 	SESSION_SECRET?: string;
 	/** `basic` (default, RFC 6749 §2.3.1) or `post`. */
 	OIDC_TOKEN_AUTH?: string;
+	/** Personal Access Tokens for the remote MCP (#131): `<sha256hex>:<label>` entries, comma- or newline-separated. */
+	DIBIBEST_PATS?: string;
+	/** Remote MCP requests per identity per minute (#132); default 60. */
+	DIBIBEST_MCP_RPM?: string;
 };
 
 export type Config = {

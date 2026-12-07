@@ -6,6 +6,7 @@ import { join, relative } from 'node:path';
 import { b64url, type Env } from './auth';
 import { makeCore, type Core } from './core';
 import { resetJwksCache } from './jwt';
+import { resetRateLimits } from './ratelimit';
 import { handleAuthorizationServerMetadata, handleMcp, handleProtectedResource } from './mcp';
 
 const ISSUER = 'https://idp-mcp.test/api/auth';
@@ -67,6 +68,7 @@ beforeEach(() => {
 	jwksHits = 0;
 	keyHasAlg = true;
 	resetJwksCache();
+	resetRateLimits();
 });
 
 /** A fake identity provider: discovery document and keys. Counts the key fetches. */

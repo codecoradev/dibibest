@@ -1,6 +1,8 @@
 // Remote MCP endpoint (epic #52, item 3): Streamable HTTP, stateless, JSON
-// responses only (no SSE, no sessions). Every request needs an OAuth access
-// token from Gatehouse for this resource; there are no API keys.
+// responses only (no SSE, no sessions). Every request needs a bearer token:
+// an OAuth access token from Gatehouse for this resource, or a Personal
+// Access Token verified against the DIBIBEST_PATS secret (#131) — there is
+// still no database. Verified callers are rate limited per identity (#132).
 //
 //   POST /mcp                                     JSON-RPC (initialize, tools/list, tools/call, ping)
 //   GET  /.well-known/oauth-protected-resource/mcp  RFC 9728 metadata → Gatehouse
@@ -11,6 +13,8 @@
 import { type Env, discover, json } from './auth';
 import type { Core, Fidelity } from './core';
 import { TokenError, verifyAccessToken } from './jwt';
+import { isPat, verifyPat } from './pat';
+import { rateLimit, rpmOf, type Now } from './ratelimit';
 
 type Fetch = typeof fetch;
 
@@ -326,8 +330,8 @@ function withCors(req: Request, res: Response): Response {
 	return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-/** /mcp: CORS preflight, then the MCP transport. */
-export async function handleMcp(req: Request, env: Env, core: Core, fetcher: Fetch = fetch): Promise<Response> {
+/** /mcp: CORS preflight, then the MCP transport. `now` is injectable so tests can fake the clock. */
+export async function handleMcp(req: Request, env: Env, core: Core, fetcher: Fetch = fetch, now: Now = Date.now): Promise<Response> {
 	if (!issuerOf(env)) return NOT_CONFIGURED();
 	if (req.method === 'OPTIONS') {
 		return withCors(
@@ -342,11 +346,11 @@ export async function handleMcp(req: Request, env: Env, core: Core, fetcher: Fet
 			})
 		);
 	}
-	return withCors(req, await serve(req, env, core, fetcher));
+	return withCors(req, await serve(req, env, core, fetcher, now));
 }
 
 /** POST /mcp (and 405 for GET/DELETE: no server-initiated stream, no sessions). */
-async function serve(req: Request, env: Env, core: Core, fetcher: Fetch): Promise<Response> {
+async function serve(req: Request, env: Env, core: Core, fetcher: Fetch, now: Now): Promise<Response> {
 	const issuer = issuerOf(env)!;
 	if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405, { allow: 'POST, OPTIONS' });
 
@@ -356,22 +360,45 @@ async function serve(req: Request, env: Env, core: Core, fetcher: Fetch): Promis
 		console.log(`mcp: 401 no bearer ua=${(req.headers.get('user-agent') ?? '').slice(0, 40)}`);
 		return unauthorized(req);
 	}
-	let jwksUri: string | undefined;
-	try {
-		jwksUri = (await discover(issuer, fetcher)).jwks_uri;
-	} catch {
-		jwksUri = undefined;
-	}
-	if (!jwksUri) return json({ error: 'the identity provider cannot be reached right now' }, 503, { 'retry-after': '30' });
-	try {
-		await verifyAccessToken(m[1], { issuer, audience: resourceOf(req), jwksUri, fetcher });
-	} catch (e) {
-		if (e instanceof TokenError) {
-			// visible in the Cloudflare real-time logs; never logs the token
-			console.warn(`mcp: token refused: ${e.message}`);
+
+	// A Personal Access Token (#131) is verified against DIBIBEST_PATS without the
+	// identity provider; anything that does not look like one goes to the OAuth
+	// path. Both produce the same identity shape, so the transport below cannot
+	// tell them apart.
+	let sub: string;
+	if (isPat(m[1])) {
+		const pat = await verifyPat(m[1], env);
+		if (!pat) {
+			console.warn('mcp: pat refused');
 			return unauthorized(req, 'invalid_token');
 		}
-		return json({ error: 'the identity provider cannot be reached right now' }, 503, { 'retry-after': '30' });
+		sub = pat.sub;
+	} else {
+		let jwksUri: string | undefined;
+		try {
+			jwksUri = (await discover(issuer, fetcher)).jwks_uri;
+		} catch {
+			jwksUri = undefined;
+		}
+		if (!jwksUri) return json({ error: 'the identity provider cannot be reached right now' }, 503, { 'retry-after': '30' });
+		try {
+			const claims = await verifyAccessToken(m[1], { issuer, audience: resourceOf(req), jwksUri, fetcher });
+			sub = claims.sub;
+		} catch (e) {
+			if (e instanceof TokenError) {
+				// visible in the Cloudflare real-time logs; never logs the token
+				console.warn(`mcp: token refused: ${e.message}`);
+				return unauthorized(req, 'invalid_token');
+			}
+			return json({ error: 'the identity provider cannot be reached right now' }, 503, { 'retry-after': '30' });
+		}
+	}
+
+	// Per-identity budget (#132): best effort, in-memory per isolate.
+	const limit = rateLimit(sub, rpmOf(env.DIBIBEST_MCP_RPM), now);
+	if (!limit.ok) {
+		console.warn(`mcp: 429 ${sub}`);
+		return json({ error: 'rate limited' }, 429, { 'retry-after': String(limit.retryAfterS) });
 	}
 
 	// The version is negotiated in `initialize` (legacy MCP, 2025-11-25 and

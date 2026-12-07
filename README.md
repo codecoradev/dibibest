@@ -115,7 +115,8 @@ cargo install --git https://github.com/codecoradev/dibibest dibibest-mcp
 { "mcpServers": { "dibibest": { "command": "dibibest-mcp" } } }
 ```
 
-Or use the remote server (no install, CodeCora ID login via OAuth, no API key)
+Or use the remote server (no install; CodeCora ID login via OAuth, or a
+Personal Access Token for headless clients — see [docs/mcp-remote.md](docs/mcp-remote.md))
 once the hosted version is live:
 
 ```json
