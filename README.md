@@ -124,9 +124,13 @@ once the hosted version is live:
 
 Tools:
 
-- `convert_schema` (`source`, `from?`, `to`) → output + fidelity
-- `render_diagram` (`source`, `from?`, `theme?` dark/light) → ERD diagram as SVG
+- `convert_schema` (`source`, `from?`, `to`, `fidelity_detail?` summary/full) → output + fidelity
+- `render_diagram` (`source`, `from?`, `theme?` dark/light) → ERD diagram as SVG + image block
+- `detect_format` (`source`) → which format the text is, with a certainty note
 - `list_formats`
+
+Resources: `resources/list` serves the format docs (DBML gaps, SQL dialects, ERD-JSON contract) and one sample schema per format; read them with `resources/read`.
+Prompts: `prompts/list` + `prompts/get` offer ready-made templates (`convert-with-fidelity`, `document-schema`, `choose-target-format`).
 
 Manifest: [server.json](server.json).
 

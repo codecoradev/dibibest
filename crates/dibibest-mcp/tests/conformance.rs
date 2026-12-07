@@ -95,7 +95,15 @@ fn tools_list_shape() {
     let r = one("tools/list", json!({}));
     let tools = r["result"]["tools"].as_array().unwrap();
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["convert_schema", "render_diagram", "list_formats"]);
+    assert_eq!(
+        names,
+        [
+            "convert_schema",
+            "render_diagram",
+            "detect_format",
+            "list_formats"
+        ]
+    );
     for t in tools {
         assert!(t["description"].is_string());
         assert_eq!(t["inputSchema"]["type"], "object");
@@ -200,6 +208,295 @@ fn render_diagram_returns_svg() {
     assert!(svg.contains(">a_id<") && svg.contains("marker-end"));
     assert_eq!(res["structuredContent"]["svg"], svg);
     assert!(res["structuredContent"]["width"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn tools_list_output_schema_for_structured_tools() {
+    let r = one("tools/list", json!({}));
+    let tools = r["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "convert_schema",
+            "render_diagram",
+            "detect_format",
+            "list_formats"
+        ]
+    );
+    let convert = &tools[0];
+    let render = &tools[1];
+    // outputSchema declarations (issue #126)
+    assert_eq!(convert["outputSchema"]["type"], "object");
+    assert_eq!(
+        convert["outputSchema"]["properties"]["output"]["type"],
+        "string"
+    );
+    assert_eq!(
+        convert["outputSchema"]["properties"]["fidelity"]["type"],
+        "object"
+    );
+    assert_eq!(
+        convert["outputSchema"]["required"],
+        json!(["output", "fidelity"])
+    );
+    assert_eq!(
+        render["outputSchema"]["properties"]["svg"]["type"],
+        "string"
+    );
+    assert_eq!(
+        render["outputSchema"]["properties"]["width"]["type"],
+        "number"
+    );
+    assert_eq!(
+        render["outputSchema"]["properties"]["height"]["type"],
+        "number"
+    );
+    assert_eq!(
+        render["outputSchema"]["required"],
+        json!(["svg", "width", "height"])
+    );
+    // list_formats has no outputSchema (plain string list result)
+    assert!(tools[3].get("outputSchema").is_none());
+    // convert_schema declares the fidelity_detail argument (issue #128)
+    assert_eq!(
+        convert["inputSchema"]["properties"]["fidelity_detail"]["enum"],
+        json!(["summary", "full"])
+    );
+}
+
+#[test]
+fn structured_content_validates_against_declared_output_schema() {
+    let convert = one(
+        "tools/call",
+        json!({ "name": "convert_schema",
+                "arguments": { "source": "Table a { id integer [pk] }", "to": "sql" } }),
+    );
+    let sc = &convert["result"]["structuredContent"];
+    assert!(sc["output"].is_string());
+    assert!(sc["fidelity"].is_object());
+    let render = one(
+        "tools/call",
+        json!({ "name": "render_diagram", "arguments": { "source": "Table a { id integer [pk] }" } }),
+    );
+    let sc = &render["result"]["structuredContent"];
+    assert!(sc["svg"].is_string());
+    assert!(sc["width"].is_number());
+    assert!(sc["height"].is_number());
+}
+
+#[test]
+fn detect_format_identifies_each_format() {
+    for (source, expected) in [
+        ("Table users {\n  id integer [pk]\n}\n", "dbml"),
+        ("CREATE TABLE users (\n  id serial PRIMARY KEY\n);\n", "sql"),
+        (
+            "datasource db {\n  provider = \"postgresql\"\n}\n\nmodel User {\n  id Int @id\n}\n",
+            "prisma",
+        ),
+        (
+            "{\n  \"version\": 1,\n  \"nodes\": [{ \"id\": \"a\", \"name\": \"a\", \"position\": null, \"columns\": [] }],\n  \"edges\": []\n}",
+            "erdjson",
+        ),
+    ] {
+        let r = one(
+            "tools/call",
+            json!({ "name": "detect_format", "arguments": { "source": source } }),
+        );
+        let res = &r["result"];
+        assert_eq!(res["isError"], false, "{source}");
+        assert_eq!(res["structuredContent"]["format"], expected, "{source}");
+        let confidence = res["structuredContent"]["confidence"]
+            .as_str()
+            .unwrap();
+        assert!(
+            confidence == "certain" || confidence == "heuristic",
+            "{confidence}"
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn detect_format_sql_dialect_ids_collapse_to_sql() {
+    let r = one(
+        "tools/call",
+        json!({ "name": "detect_format",
+                "arguments": { "source": "CREATE TABLE t (a int);\n" } }),
+    );
+    assert_eq!(r["result"]["structuredContent"]["format"], "sql");
+}
+
+#[test]
+fn detect_format_undetectable_is_actionable_tool_error() {
+    let r = one(
+        "tools/call",
+        json!({ "name": "detect_format", "arguments": { "source": "hello world" } }),
+    );
+    assert_eq!(r["result"]["isError"], true);
+    assert!(r.get("error").is_none(), "tool failures are not RPC errors");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("error[undetectable]"), "{text}");
+    assert!(text.contains("from"), "suggests explicit from: {text}");
+}
+
+#[test]
+fn fidelity_detail_full_lists_dropped_items() {
+    let src = "Table a { id int [pk] }\nTable b { a_id int }\nRef: b.a_id >? a.id\n";
+    let full = one(
+        "tools/call",
+        json!({ "name": "convert_schema",
+                "arguments": { "source": src, "from": "dbml", "to": "sql", "fidelity_detail": "full" } }),
+    );
+    assert_eq!(full["result"]["isError"], false);
+    let text = full["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("-- dropped --"), "{text}");
+    assert!(text.contains("optional relationship"), "{text}");
+    // structuredContent always carries the dropped list, detail only changes the text
+    assert!(!full["result"]["structuredContent"]["fidelity"]["dropped"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn fidelity_detail_default_is_summary_and_byte_identical_to_legacy() {
+    let src = "Table a { id int [pk] }\nTable b { a_id int }\nRef: b.a_id >? a.id\n";
+    let implicit = one(
+        "tools/call",
+        json!({ "name": "convert_schema",
+                "arguments": { "source": src, "from": "dbml", "to": "sql" } }),
+    );
+    let explicit = one(
+        "tools/call",
+        json!({ "name": "convert_schema",
+                "arguments": { "source": src, "from": "dbml", "to": "sql", "fidelity_detail": "summary" } }),
+    );
+    let implicit_text = implicit["result"]["content"][0]["text"].as_str().unwrap();
+    let explicit_text = explicit["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(implicit_text, explicit_text);
+    assert!(!implicit_text.contains("-- dropped --"), "{implicit_text}");
+    // the summary shape is unchanged (backward compatible)
+    assert!(implicit_text.contains("round-trip: "));
+}
+
+#[test]
+fn fidelity_detail_invalid_value_is_tool_error() {
+    let r = one(
+        "tools/call",
+        json!({ "name": "convert_schema",
+                "arguments": { "source": "Table a { id int [pk] }", "to": "sql", "fidelity_detail": "verbose" } }),
+    );
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("error[invalid-argument]"), "{text}");
+}
+
+#[test]
+fn render_diagram_returns_image_block_that_decodes_to_the_svg() {
+    let r = one(
+        "tools/call",
+        json!({ "name": "render_diagram", "arguments": { "source": "Table a {\n  id integer [pk]\n}\nTable b {\n  a_id integer\n}\nRef: b.a_id > a.id\n" } }),
+    );
+    let res = &r["result"];
+    assert_eq!(res["isError"], false);
+    let content = res["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "text + image blocks");
+    assert_eq!(content[0]["type"], "text");
+    let svg = content[0]["text"].as_str().unwrap();
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/svg+xml");
+    let data = content[1]["data"].as_str().unwrap();
+    assert!(!data.is_empty());
+    assert!(
+        data.len().is_multiple_of(4),
+        "base64 length is a multiple of 4 (padding included)"
+    );
+    // decode the hand-rolled base64 (strict alphabet, `=` padding)
+    let decoded = base64_decode(data).expect("valid base64");
+    assert_eq!(
+        decoded,
+        svg.as_bytes(),
+        "image decodes to the same SVG bytes"
+    );
+    assert_eq!(
+        res["structuredContent"]["svg"], svg,
+        "structuredContent unchanged"
+    );
+}
+
+/// Test-side decoder mirroring the server's standard base64 (RFC 4648).
+fn base64_decode(encoded: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut values = Vec::with_capacity(encoded.len());
+    for (i, c) in encoded.bytes().enumerate() {
+        if c == b'=' {
+            let rest = &encoded[i..];
+            if rest.len() > 2 || rest.chars().any(|b| b != '=') || !encoded.len().is_multiple_of(4)
+            {
+                return None;
+            }
+            break;
+        }
+        let v = ALPHABET.iter().position(|a| *a == c)? as u32;
+        values.push(v);
+    }
+    let mut out = Vec::with_capacity(values.len() * 3 / 4);
+    for chunk in values.chunks(4) {
+        let mut n = 0u32;
+        for (i, v) in chunk.iter().enumerate() {
+            n |= v << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+#[test]
+fn unknown_format_id_in_any_tool_gets_catalog_error_with_nearest_match() {
+    // convert_schema `to`
+    let r = one(
+        "tools/call",
+        json!({ "name": "convert_schema",
+                "arguments": { "source": "Table a { id int [pk] }", "to": "sgl" } }),
+    );
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("error[unknown-format]"), "{text}");
+    assert!(
+        text.contains("dbml") && text.contains("erdjson"),
+        "lists valid ids: {text}"
+    );
+    assert!(text.contains("did you mean `sql`?"), "typo hint: {text}");
+
+    // convert_schema `from`
+    let r = one(
+        "tools/call",
+        json!({ "name": "convert_schema",
+                "arguments": { "source": "x", "from": "dbmls", "to": "sql" } }),
+    );
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("error[unknown-format]"), "{text}");
+    assert!(text.contains("did you mean `dbml`?"), "{text}");
+}
+
+#[test]
+fn unknown_format_hint_absent_for_unrelated_id() {
+    let r = one(
+        "tools/call",
+        json!({ "name": "convert_schema",
+                "arguments": { "source": "Table a { id int [pk] }", "to": "zzzzzzzzzzz" } }),
+    );
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("error[unknown-format]"), "{text}");
+    assert!(text.contains("no similar format id"), "{text}");
 }
 
 #[test]
