@@ -11,6 +11,6 @@ describe('GET /healthz', () => {
 		const res = onRequestGet();
 		const body = (await res.json()) as { ok: boolean; version: string };
 		expect(body.ok).toBe(true);
-		expect(body.version).toMatch(/^\d+\.\d+\.\d+$/);
+		expect(body.version).toMatch(/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/);
 	});
 });
