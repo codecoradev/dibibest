@@ -18,7 +18,8 @@ scope difference today (everything the remote MCP serves is read-only).
 
     dbb_pat_<32 or more alphanumerics>
 
-Example: `dbb_pat_9fX2cK7qLm0ZvR4tN8wYhJ5bD3sA6gE1`.
+The prefix `dbb_pat_` is fixed; the rest is random alphanumerics (40 chars is
+a good length). The verification pattern is `/^dbb_pat_[A-Za-z0-9]{32,}$/`.
 
 ## How verification works (no database)
 
@@ -35,14 +36,14 @@ generated them and in the client config — never on the server, never in logs.
 
 ### Minting a token and publishing its hash
 
-Generate a token locally (any generator works; `openssl` is shown), then hash
-it and put `<hash>:<label>` into the `DIBIBEST_PATS` secret:
+Generate a token locally (any generator works; `openssl` is shown), hash it,
+and put `<hash>:<label>` into the `DIBIBEST_PATS` secret. Never paste a
+complete token anywhere but the client config:
 
-    TOKEN="dbb_pat_$(openssl rand -hex 24 | base64 | tr -dc 'A-Za-z0-9' | head -c 40)"
-    printf '%s\n' "$TOKEN"                      # give this to the client, once
-    printf '%s' "$TOKEN" | shasum -a 256        # macOS; on Linux: sha256sum
-    # prints <sha256hex> — pipe the whole entry into the secret:
-    #   printf '%s:ci\n' "$(printf '%s' "$TOKEN" | shasum -a 256 | cut -d' ' -f1)"
+    SUFFIX="$(openssl rand -base64 30 | tr -dc 'A-Za-z0-9' | head -c 40)"
+    TOKEN="dbb_pat_$SUFFIX"                     # the client's secret; show it once
+    printf '%s:ci\n' "$(printf '%s' "$TOKEN" | shasum -a 256 | cut -d' ' -f1)"   # macOS; on Linux: sha256sum
+    # → the `<sha256hex>:ci` line to paste into the secret below
 
     wrangler pages secret put DIBIBEST_PATS --project-name dibibest
     # paste one or more `<sha256hex>:<label>` entries, comma- or newline-separated
