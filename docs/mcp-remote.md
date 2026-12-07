@@ -40,9 +40,12 @@ Generate a token locally (any generator works; `openssl` is shown), hash it,
 and put `<hash>:<label>` into the `DIBIBEST_PATS` secret. Never paste a
 complete token anywhere but the client config:
 
-    PREFIX=dbb_pat_
-    TOKEN="${PREFIX}$(openssl rand -base64 30 | tr -dc 'A-Za-z0-9' | head -c 40)"   # the client's secret; show it once
-    printf '%s:ci\n' "$(printf '%s' "$TOKEN" | shasum -a 256 | cut -d' ' -f1)"   # macOS; on Linux: sha256sum
+    # 1. generate 40 alnum chars, then build the token by hand:
+    #    the literal prefix `dbb_pat_` followed by those 40 characters
+    openssl rand -base64 30 | tr -dc 'A-Za-z0-9' | head -c 40
+    # 2. hash the FULL token (prefix + characters), one line to paste into the
+    #    secret; replace <token> with it — the shell keeps it out of any file:
+    printf '<token>:ci\n' | tr -d '\n' | shasum -a 256 | cut -d' ' -f1   # macOS; on Linux: sha256sum
     # → the `<sha256hex>:ci` line to paste into the secret below
 
     wrangler pages secret put DIBIBEST_PATS --project-name dibibest
