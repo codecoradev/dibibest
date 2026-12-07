@@ -36,8 +36,9 @@ services:
         required: false # without it the server runs with no sign-in and no MCP
 
     # Not secret, safe to keep in this file. The image already sets ADDR, DATA_DIR and WEB_DIR.
+    # TRUSTED_PROXIES is overridable from .env (set DIBIBEST_TRUSTED_PROXIES=1 behind Cloudflare); default 0.
     environment:
-      DIBIBEST_TRUSTED_PROXIES: "0" # no proxy in front. "1" when the only thing in front is Cloudflare itself.
+      DIBIBEST_TRUSTED_PROXIES: "${DIBIBEST_TRUSTED_PROXIES:-0}"
       DIBIBEST_SHUTDOWN_GRACE_SECS: "20"
       # Scheduled backups into the host folder mounted below. Remove these three lines to have none.
       DIBIBEST_BACKUP_DIR: /backup
