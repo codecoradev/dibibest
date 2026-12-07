@@ -401,6 +401,22 @@ fn prompts_get_missing_arguments_leave_empty_spots() {
 }
 
 #[test]
+fn prompts_get_source_containing_placeholder_text_is_not_resubstituted() {
+    // A source value containing `{to}` must survive verbatim: substitution is
+    // single-pass, values are never rescanned as placeholders.
+    let r = one(
+        "prompts/get",
+        json!({ "name": "convert-with-fidelity",
+                "arguments": { "source": "Note: 'see {to} docs'", "to": "sql" } }),
+    );
+    let text = r["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("see {to} docs"), "{text}");
+    assert!(!text.contains("see sql docs"), "{text}");
+}
+
+#[test]
 fn prompts_get_unknown_name_is_invalid_params_and_server_survives() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_dibibest-mcp"))
         .stdin(Stdio::piped())

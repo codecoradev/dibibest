@@ -287,11 +287,7 @@ fn handle(
             let args = p.get("arguments").cloned().unwrap_or(json!({}));
             match PROMPTS.iter().find(|spec| spec.name == name) {
                 Some(spec) => {
-                    let mut text = spec.template.to_string();
-                    for (arg, _, _) in spec.args {
-                        let value = args.get(*arg).and_then(|v| v.as_str()).unwrap_or("");
-                        text = text.replace(&format!("{{{arg}}}"), value);
-                    }
+                    let text = interpolate(spec.template, spec.args, &args);
                     json!({
                         "messages": [{
                             "role": "user",
@@ -304,6 +300,44 @@ fn handle(
         }
         _ => return Ok(None),
     }))
+}
+
+/// Replace each `{arg}` placeholder in one left-to-right pass; replacement
+/// text is never rescanned, so an argument value containing `{other}` (or
+/// `{arg}` itself) cannot be re-substituted by a later placeholder.
+fn interpolate(template: &str, args: &[(&str, &str, bool)], values: &Value) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let (before, after) = rest.split_at(open);
+        out.push_str(before);
+        let after = &after[1..];
+        match after.find('}') {
+            Some(close) => {
+                let name = &after[..close];
+                let value = args
+                    .iter()
+                    .find(|(arg, _, _)| *arg == name)
+                    .map(|(arg, _, _)| values.get(*arg).and_then(|v| v.as_str()).unwrap_or(""));
+                match value {
+                    Some(v) => out.push_str(v),
+                    None => {
+                        // Not a template placeholder (e.g. JSON examples): keep verbatim.
+                        out.push('{');
+                        out.push_str(name);
+                        out.push('}');
+                    }
+                }
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn tool_call(name: &str, args: &Value, registry: &Registry) -> Value {
