@@ -4,6 +4,7 @@ import { b64url, type Env } from './auth';
 import { makeCore, type Core } from './core';
 import { resetJwksCache, verifyAccessToken, TokenError } from './jwt';
 import { handleAuthorizationServerMetadata, handleMcp, handleProtectedResource, MAX_BODY_BYTES } from './mcp';
+import { resetRateLimits } from './ratelimit';
 
 const ISSUER = 'https://idp-mcp.test/api/auth';
 const ENV: Env = { OIDC_ISSUER: ISSUER };
@@ -27,7 +28,10 @@ beforeAll(async () => {
 	core = makeCore(new WebAssembly.Module(readFileSync(wasm)));
 });
 
-afterEach(() => resetJwksCache());
+afterEach(() => {
+	resetJwksCache();
+	resetRateLimits();
+});
 
 const fetcher = (async (input: RequestInfo | URL) => {
 	const url = String(input);
@@ -49,6 +53,15 @@ const fetcher = (async (input: RequestInfo | URL) => {
 
 const now = () => Math.floor(Date.now() / 1000);
 const enc = (v: unknown) => b64url(new TextEncoder().encode(JSON.stringify(v)));
+
+const sha256hex = async (s: string) =>
+	[...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))]
+		.map((b) => b.toString(16).padStart(2, '0'))
+		.join('');
+
+const PAT_TOKEN = `dbb_pat_${'T'.repeat(40)}`;
+/** An env whose DIBIBEST_PATS knows `token` under `label`. */
+const patEnv = async (label = 'ci', token = PAT_TOKEN): Promise<Env> => ({ ...ENV, DIBIBEST_PATS: `${await sha256hex(token)}:${label}` });
 
 async function jwt(
 	claims: Record<string, unknown> = {},
@@ -171,7 +184,82 @@ describe('auth', () => {
 	});
 });
 
-describe('transport', () => {
+	describe('personal access tokens (#131)', () => {
+		test('a valid PAT is accepted without touching the identity provider', async () => {
+			jwksHits = 0;
+			const res = await handleMcp(post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { authorization: `Bearer ${PAT_TOKEN}` }), await patEnv(), core, fetcher);
+			expect(res.status).toBe(200);
+			expect(jwksHits).toBe(0);
+		});
+
+		test('an unknown PAT → the same 401 shape as the OAuth path', async () => {
+			const other = `dbb_pat_${'X'.repeat(40)}`;
+			const res = await handleMcp(post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { authorization: `Bearer ${other}` }), await patEnv(), core, fetcher);
+			expect(res.status).toBe(401);
+			expect(res.headers.get('www-authenticate')).toContain(`resource_metadata="${APP}/.well-known/oauth-protected-resource/mcp"`);
+			expect(res.headers.get('www-authenticate')).toContain('error="invalid_token"');
+		});
+
+		test('a PAT-shaped token with no DIBIBEST_PATS configured → 401', async () => {
+			const res = await handleMcp(post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { authorization: `Bearer ${PAT_TOKEN}` }), ENV, core, fetcher);
+			expect(res.status).toBe(401);
+		});
+
+		test('PATs run the same tools: list_formats via pat:ci', async () => {
+			const res = await handleMcp(
+				post({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_formats', arguments: {} } }, { authorization: `Bearer ${PAT_TOKEN}` }),
+				await patEnv(),
+				core,
+				fetcher
+			);
+			expect(res.status).toBe(200);
+			expect(((await res.json()) as any).result.content[0].text).toContain('sql:sqlite');
+		});
+
+		test('a token with dots stays on the OAuth path (never matches a PAT entry)', async () => {
+			const jwtish = `jwt.${'x'.repeat(40)}.sig`;
+			const res = await handleMcp(post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { authorization: `Bearer ${jwtish}` }), await patEnv(), core, fetcher);
+			expect(res.status).toBe(401);
+		});
+	});
+
+	describe('rate limit (#132)', () => {
+		test('over DIBIBEST_MCP_RPM → 429 with retry-after and a JSON error', async () => {
+			const env: Env = { ...ENV, DIBIBEST_MCP_RPM: '2' };
+			let t = 0;
+			const clock = () => (t += 1000); // fake clock, 1s resolution
+			const call = async () => handleMcp(post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { authorization: `Bearer ${await jwt()}` }), env, core, fetcher, clock);
+			expect((await call()).status).toBe(200);
+			expect((await call()).status).toBe(200);
+			const over = await call();
+			expect(over.status).toBe(429);
+			expect(Number(over.headers.get('retry-after'))).toBeGreaterThan(0);
+			expect(((await over.json()) as any).error).toBe('rate limited');
+		});
+
+		test('identities are limited independently (a PAT budget is separate from the OAuth sub)', async () => {
+			const env: Env = { ...(await patEnv()), DIBIBEST_MCP_RPM: '1' };
+			let t = 0;
+			const clock = () => (t += 1000);
+			const oauth = async () => handleMcp(post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { authorization: `Bearer ${await jwt()}` }), env, core, fetcher, clock);
+			const patCall = () => handleMcp(post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { authorization: `Bearer ${PAT_TOKEN}` }), env, core, fetcher, clock);
+			expect((await oauth()).status).toBe(200);
+			expect((await oauth()).status).toBe(429); // u1 is now over
+			expect((await patCall()).status).toBe(200); // pat:ci unaffected
+		});
+
+		test('429 is a transport error before the body is parsed', async () => {
+			const env: Env = { ...ENV, DIBIBEST_MCP_RPM: '1' };
+			let t = 0;
+			const clock = () => (t += 1000);
+			const first = await handleMcp(post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { authorization: `Bearer ${await jwt()}` }), env, core, fetcher, clock);
+			expect(first.status).toBe(200);
+			const second = await handleMcp(post('{nope', { authorization: `Bearer ${await jwt()}` }), env, core, fetcher, clock);
+			expect(second.status).toBe(429); // not 400: the limit runs before JSON parsing
+		});
+	});
+
+	describe('transport', () => {
 	test('not configured → 404', async () => {
 		const res = await handleMcp(post({}), {}, core, fetcher);
 		expect(res.status).toBe(404);
