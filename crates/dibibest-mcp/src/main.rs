@@ -10,6 +10,12 @@ use dibibest_core::{detect_format, FormatId, Registry};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
+/// Protocol versions the server speaks, latest first (mirrors
+/// `PROTOCOL_VERSIONS` in `apps/web/server/mcp.ts`).
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+/// Version returned when the client requests nothing the server supports.
+const FALLBACK_PROTOCOL_VERSION: &str = "2025-06-18";
+
 fn main() -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -48,15 +54,27 @@ fn rpc_error(id: Value, code: i32, message: String) -> Value {
 /// `None` = method not found (JSON-RPC -32601).
 fn handle(method: &str, params: Option<&Value>, registry: &Registry) -> Option<Value> {
     Some(match method {
-        "initialize" => json!({
-            "protocolVersion": "2025-06-18",
+        "ping" => json!({}),
+        "initialize" => {
+            let requested = params
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let negotiated = if PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                FALLBACK_PROTOCOL_VERSION
+            };
+            json!({
+            "protocolVersion": negotiated,
             "capabilities": { "tools": {} },
             "serverInfo": {
                 "name": "dibibest",
                 "title": "dibibest — bidirectional schema conversion",
                 "version": env!("CARGO_PKG_VERSION"),
             }
-        }),
+            })
+        }
         "tools/list" => json!({
             "tools": [{
                 "name": "convert_schema",
