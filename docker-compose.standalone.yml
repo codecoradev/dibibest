@@ -3,7 +3,8 @@
 # proxy on the host, or plain HTTP on a private network), and state should be visible as plain folders.
 #
 #   mkdir -p data backups && sudo chown -R 10001:10001 data backups
-#   printf 'DIBIBEST_PUBLIC_URL=...\nDIBIBEST_OIDC_ISSUER=...\nDIBIBEST_OIDC_CLIENT_ID=...\nDIBIBEST_OIDC_CLIENT_SECRET=...\nDIBIBEST_SESSION_SECRET=...\n' > .env
+#   $EDITOR .env   # set DIBIBEST_PUBLIC_URL, DIBIBEST_OIDC_ISSUER, DIBIBEST_OIDC_CLIENT_ID,
+#                  # DIBIBEST_OIDC_CLIENT_SECRET, DIBIBEST_SESSION_SECRET (see docs/deploy.md)
 #   docker compose -f docker-compose.standalone.yml up -d
 #   docker compose -f docker-compose.standalone.yml logs -f dibibest
 #
