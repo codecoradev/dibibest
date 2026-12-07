@@ -40,8 +40,8 @@ Generate a token locally (any generator works; `openssl` is shown), hash it,
 and put `<hash>:<label>` into the `DIBIBEST_PATS` secret. Never paste a
 complete token anywhere but the client config:
 
-    SUFFIX="$(openssl rand -base64 30 | tr -dc 'A-Za-z0-9' | head -c 40)"
-    TOKEN="dbb_pat_$SUFFIX"                     # the client's secret; show it once
+    PREFIX=dbb_pat_
+    TOKEN="${PREFIX}$(openssl rand -base64 30 | tr -dc 'A-Za-z0-9' | head -c 40)"   # the client's secret; show it once
     printf '%s:ci\n' "$(printf '%s' "$TOKEN" | shasum -a 256 | cut -d' ' -f1)"   # macOS; on Linux: sha256sum
     # → the `<sha256hex>:ci` line to paste into the secret below
 
