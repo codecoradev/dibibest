@@ -41,7 +41,8 @@ it and put `<hash>:<label>` into the `DIBIBEST_PATS` secret:
     TOKEN="dbb_pat_$(openssl rand -hex 24 | base64 | tr -dc 'A-Za-z0-9' | head -c 40)"
     printf '%s\n' "$TOKEN"                      # give this to the client, once
     printf '%s' "$TOKEN" | shasum -a 256        # macOS; on Linux: sha256sum
-    # → e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855:ci
+    # prints <sha256hex> — pipe the whole entry into the secret:
+    #   printf '%s:ci\n' "$(printf '%s' "$TOKEN" | shasum -a 256 | cut -d' ' -f1)"
 
     wrangler pages secret put DIBIBEST_PATS --project-name dibibest
     # paste one or more `<sha256hex>:<label>` entries, comma- or newline-separated
