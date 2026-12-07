@@ -134,6 +134,20 @@ const PROMPTS: [PromptSpec; 3] = [
 ];
 
 fn main() -> std::io::Result<()> {
+    // `--version` / `-V`: print the crate version and exit before the stdio
+    // loop (issue #133); any other argument is refused, the server reads stdin.
+    if let Some(arg) = std::env::args().nth(1) {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("dibibest-mcp {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            other => {
+                eprintln!("dibibest-mcp: unknown argument `{other}`; the server reads JSON-RPC from stdin (--version for the version)");
+                std::process::exit(2);
+            }
+        }
+    }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let registry = Registry::with_defaults();
