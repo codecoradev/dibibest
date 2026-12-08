@@ -87,10 +87,20 @@ class Workspace {
 	/** Bumped on every change; a save only reports "saved" for the latest. */
 	#rev = 0;
 	#seq = 0;
-	/** Monotonic cloud-save counter: the idempotency key must differ per payload even in the same ms. */
-	#cloudSeq = 0;
 	/** Cloud saves since the last snapshot: snapshots are periodic, not per keystroke-save. */
 	#cloudSinceSnapshot = 0;
+
+	/** A per-project idempotency key that never repeats, even across reloads. */
+	#cloudKey(projectId: string): string {
+		let n = 0;
+		try {
+			n = Number(localStorage.getItem(`dibibest:cloud-seq:${projectId}`) ?? '0') + 1;
+			localStorage.setItem(`dibibest:cloud-seq:${projectId}`, String(n));
+		} catch {
+			n = Date.now(); // storage blocked: a timestamp is still unique enough per save
+		}
+		return `save-${n}`;
+	}
 
 	/** Open the last project, or the newest, or create the sample project. */
 	async boot() {
@@ -144,20 +154,35 @@ class Workspace {
 		else await this.newProject(this.projectName);
 	}
 
-	/** Copies every local project to the cloud once (idempotent by id). */
+	/**
+	 * Copies the local projects to the cloud once. A project already on the cloud keeps its cloud
+	 * content (never replaced by a possibly-stale local copy); failures surface in the save state.
+	 */
 	async #migrateLocalToCloud() {
 		if (this.migrating) return;
 		this.migrating = true;
+		this.saveState = 'saving';
+		let failed = false;
 		try {
 			const local = await listProjects();
+			const cloud = await cloudList().catch(() => []);
+			const cloudIds = new Set(cloud.map((p) => p.id));
 			for (const s of local) {
+				if (cloudIds.has(s.id)) continue; // the cloud copy wins: never overwrite newer content
 				const p = await getProject(s.id);
 				if (!p) continue;
-				await cloudCreate(p.id, p.name, 1).catch(() => {});
-				await cloudSave(p.id, `migrate-${s.updatedAt}`, packState(p), { state: packState(p) }).catch(() => {}); // duplicate retries stay green
+				try {
+					await cloudCreate(p.id, p.name, 1);
+					await cloudSave(p.id, `migrate-${s.updatedAt}`, packState(p), { state: packState(p) });
+				} catch {
+					failed = true; // keep going: one broken project must not stop the rest
+				}
 			}
+		} catch {
+			failed = true;
 		} finally {
 			this.migrating = false;
+			this.saveState = failed ? 'error' : 'saved';
 		}
 	}
 
@@ -193,11 +218,10 @@ class Workspace {
 				if (!this.projects.some((p) => p.id === snap.id) && this.projectId === snap.id) {
 					await cloudCreate(snap.id, snap.name).catch(() => {});
 				}
-				this.#cloudSeq++;
 				this.#cloudSinceSnapshot++;
 				const withSnapshot = this.#cloudSinceSnapshot >= 10;
 				if (withSnapshot) this.#cloudSinceSnapshot = 0;
-				await cloudSave(snap.id, `save-${this.#cloudSeq}`, packState(snap), {
+				await cloudSave(snap.id, this.#cloudKey(snap.id), packState(snap), {
 					state: withSnapshot ? packState(snap) : undefined
 				});
 			} else {
