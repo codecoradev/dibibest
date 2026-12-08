@@ -163,18 +163,40 @@
 			>
 			{#if showProjects}
 				<div class="menu left" role="menu" aria-label="Projects">
+					{#if ws.cloudAvailable}
+						<div class="menu-label" role="group" aria-label="Where projects are saved">
+							<button
+								role="menuitemradio"
+								aria-checked={ws.storage === 'local'}
+								class:active={ws.storage === 'local'}
+								onclick={() => ws.useStorage('local')}>◍ This browser</button
+							>
+							<button
+								role="menuitemradio"
+								aria-checked={ws.storage === 'cloud'}
+								class:active={ws.storage === 'cloud'}
+								onclick={() => ws.useStorage('cloud')}>☁ {auth.user?.email?.split('@')[0] ?? 'Cloud'}</button
+							>
+						</div>
+						<div class="sep" role="separator"></div>
+					{/if}
 					<button role="menuitem" onclick={create}>＋ New project</button>
 					<button role="menuitem" onclick={chooseFile}>⇪ Import file…{#if !auth.mayTransfer}<span class="fmt">sign in</span>{/if}</button>
 					<button role="menuitem" onclick={rename}>✎ Rename…</button>
 					<button role="menuitem" class="danger" onclick={remove}>✕ Delete…</button>
 					{#if ws.projects.length}
 						<div class="sep" role="separator"></div>
-						<div class="menu-label">Saved in this browser</div>
+						<div class="menu-label">{ws.storage === 'cloud' ? 'On the server' : 'Saved in this browser'}</div>
 						{#each ws.projects as p (p.id)}
 							<button role="menuitem" aria-current={p.id === ws.projectId} onclick={() => open(p.id)}>
 								{p.name}<span class="fmt">{p.format}</span>
 							</button>
 						{/each}
+					{:else if ws.storage === 'cloud'}
+						<div class="menu-label">no cloud projects yet — this save creates one</div>
+					{/if}
+					{#if ws.migrating}
+						<div class="menu-label">copying local projects…</div>
 					{/if}
 				</div>
 			{/if}
@@ -276,6 +298,18 @@
 		gap: var(--sp-2);
 		font-weight: 650;
 		min-width: 0;
+	}
+	.menu-label {
+		display: flex;
+		gap: 2px;
+	}
+	.menu-label button {
+		flex: 1;
+		opacity: 0.7;
+	}
+	.menu-label button.active {
+		opacity: 1;
+		font-weight: 600;
 	}
 	.projects {
 		position: relative;
@@ -475,7 +509,19 @@
 		.who {
 			display: none;
 		}
-		.projects {
+		.menu-label {
+		display: flex;
+		gap: 2px;
+	}
+	.menu-label button {
+		flex: 1;
+		opacity: 0.7;
+	}
+	.menu-label button.active {
+		opacity: 1;
+		font-weight: 600;
+	}
+	.projects {
 			min-width: 0;
 		}
 		.project-name {

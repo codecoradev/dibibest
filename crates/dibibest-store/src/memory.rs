@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Project {
+    title: String,
     schema_version: u32,
     created_at_ms: i64,
     ops: Vec<StoredOp>,
@@ -37,7 +38,7 @@ impl MemoryStore {
     {
         let store = MemoryStore::new();
         for (id, owner) in projects {
-            store.create_project_for(id, 1, owner).unwrap();
+            store.create_project_for(id, "", 1, owner).unwrap();
         }
         store
     }
@@ -67,10 +68,16 @@ pub(crate) fn now_ms() -> i64 {
 
 impl Store for MemoryStore {
     fn create_project(&self, id: &str, schema_version: u32) -> Result<()> {
-        self.create_project_for(id, schema_version, "local")
+        self.create_project_for(id, "", schema_version, "local")
     }
 
-    fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
+    fn create_project_for(
+        &self,
+        id: &str,
+        title: &str,
+        schema_version: u32,
+        owner: &str,
+    ) -> Result<()> {
         let mut projects = self.projects.lock().unwrap();
         let key = ProjectKey {
             owner: owner.to_string(),
@@ -82,12 +89,25 @@ impl Store for MemoryStore {
         projects.insert(
             key,
             Project {
+                title: title.to_string(),
                 schema_version,
                 created_at_ms: now_ms(),
                 ops: Vec::new(),
                 snapshots: Vec::new(),
             },
         );
+        Ok(())
+    }
+
+    fn rename_project(&self, owner: &str, project: &str, title: &str) -> Result<()> {
+        let mut projects = self.projects.lock().unwrap();
+        let p = projects
+            .get_mut(&ProjectKey {
+                owner: owner.to_string(),
+                id: project.to_string(),
+            })
+            .ok_or(StoreError::NotFound)?;
+        p.title = title.to_string();
         Ok(())
     }
 
@@ -196,6 +216,7 @@ impl Store for MemoryStore {
             .map(|(k, p)| ProjectSummary {
                 id: k.id.clone(),
                 owner: k.owner.clone(),
+                title: p.title.clone(),
                 schema_version: p.schema_version,
                 seq: p.ops.len() as u64,
                 created_at_ms: p.created_at_ms,
