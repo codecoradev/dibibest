@@ -28,8 +28,11 @@ impl Store for Tmp {
     fn create_project(&self, id: &str, v: u32) -> Result<()> {
         self.store.create_project(id, v)
     }
-    fn create_project_for(&self, id: &str, v: u32, o: &str) -> Result<()> {
-        self.store.create_project_for(id, v, o)
+    fn create_project_for(&self, id: &str, t: &str, v: u32, o: &str) -> Result<()> {
+        self.store.create_project_for(id, t, v, o)
+    }
+    fn rename_project(&self, o: &str, p: &str, t: &str) -> Result<()> {
+        self.store.rename_project(o, p, t)
     }
     fn append(&self, o: &str, p: &str, op: OpInput) -> Result<Appended> {
         self.store.append(o, p, op)

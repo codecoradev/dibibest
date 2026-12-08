@@ -26,7 +26,7 @@ use std::sync::Arc;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/projects", get(list).post(create))
-        .route("/projects/{id}", get(open).delete(delete))
+        .route("/projects/{id}", get(open).delete(delete).patch(rename))
         .route("/projects/{id}/ops", post(append_op))
 }
 
@@ -101,6 +101,7 @@ async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
             json!({
                 "projects": rows.iter().map(|p| json!({
                     "id": p.id,
+                    "title": p.title,
                     "seq": p.seq,
                     "schemaVersion": p.schema_version,
                     "createdAt": p.created_at_ms,
@@ -113,7 +114,7 @@ async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 /// The open page: the ops after `after`, at most `limit` (capped).
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct PageQuery {
     after: Option<u64>,
     limit: Option<usize>,
@@ -127,6 +128,8 @@ const DEFAULT_PAGE_LIMIT: usize = 200;
 #[derive(Deserialize)]
 struct CreateBody {
     id: String,
+    #[serde(default)]
+    title: String,
     #[serde(rename = "schemaVersion", default = "default_schema_version")]
     schema_version: u32,
 }
@@ -156,9 +159,10 @@ async fn create(
     }
     let store = Arc::clone(&state.store) as Arc<dyn Store>;
     let id_owned = id.to_string();
+    let title_owned = body.title.trim().to_string();
     let created = tokio::task::spawn_blocking(move || {
         store
-            .create_project_for(&id_owned, body.schema_version, &user)
+            .create_project_for(&id_owned, &title_owned, body.schema_version, &user)
             .map(|_| id_owned)
     })
     .await
@@ -185,10 +189,11 @@ async fn open(
         );
     };
     // store calls block on the writer thread: keep them off the async workers (one blocking job
-    // for the whole read, so a page is one hop to the writer)
+    // for the whole read, so a page is one hop to the writer) — same shape as #146's first fix
     let store = Arc::clone(&state.store) as Arc<dyn Store>;
-    let id2 = id.clone();
     let user2 = user.clone();
+    let id2 = id.clone();
+    let page2 = page.clone();
     let opened = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
         let (user, id) = (user2, id2);
         if !store.owner_is(&user, &id) {
@@ -196,11 +201,14 @@ async fn open(
             return Err(StoreError::NotFound);
         }
         let snapshot = store.latest_snapshot(&user, &id)?;
-        let after = page
+        let after = page2
             .after
             .or_else(|| snapshot.as_ref().map(|s| s.seq))
             .unwrap_or(0);
-        let limit = page.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT);
+        let limit = page2
+            .limit
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .min(MAX_PAGE_LIMIT);
         let ops = store.ops_after(&user, &id, after, limit)?;
         let latest_seq = store.latest_seq(&user, &id)?;
         Ok((snapshot, after, limit, ops, latest_seq))
@@ -241,6 +249,10 @@ struct OpBody {
     payload: String,
     #[serde(rename = "schemaVersion", default = "default_schema_version")]
     schema_version: u32,
+    #[serde(rename = "snapshotSeq")]
+    snapshot_seq: Option<u64>,
+    #[serde(rename = "snapshotState")]
+    snapshot_state: Option<String>,
 }
 
 /// `POST /projects/:id/ops` — append one op. The actor is the signed-in identity.
@@ -265,13 +277,23 @@ async fn append_op(
         payload: body.payload,
         schema_version: body.schema_version,
     };
+    let snap_seq = body.snapshot_seq;
+    let snap_state = body.snapshot_state;
     let appended = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
         let (user, id) = (user2, id2);
         if !store.owner_is(&user, &id) {
             // a foreign project is 404, never a leak
             return Err(StoreError::NotFound);
         }
-        store.append(&user, &id, input)
+        let a = store.append(&user, &id, input)?;
+        // snapshot at the appended op's seq when only the state is given (the web's
+        // save-and-snapshot in one call); an explicit `snapshotSeq` wins. A duplicate
+        // op gets no snapshot: one already exists at that seq, and a retry must succeed.
+        if let Some(state) = snap_state.filter(|_| !a.duplicate) {
+            let seq = snap_seq.unwrap_or(a.seq);
+            store.save_snapshot(&user, &id, seq, &state, body.schema_version)?;
+        }
+        Ok(a)
     })
     .await
     .unwrap_or_else(|_| Err(StoreError::Io("the store worker stopped".into())));
@@ -280,6 +302,43 @@ async fn append_op(
             StatusCode::OK,
             json!({ "seq": a.seq, "duplicate": a.duplicate }),
         ),
+        Err(e) => store_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    title: String,
+}
+
+/// `PATCH /projects/:id` — rename, owner-only.
+async fn rename(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> Response {
+    let Some(user) = current_user(&state, &headers) else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "sign in to use projects" }),
+        );
+    };
+    let title = body.title.trim().to_string();
+    if title.is_empty() || title.len() > 200 {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "title must be 1-200 characters" }),
+        );
+    }
+    let store = Arc::clone(&state.store) as Arc<dyn Store>;
+    let id2 = id.clone();
+    let title2 = title.clone();
+    let renamed = tokio::task::spawn_blocking(move || store.rename_project(&user, &id2, &title2))
+        .await
+        .unwrap_or_else(|_| Err(StoreError::Io("the store worker stopped".into())));
+    match renamed {
+        Ok(()) => json_response(StatusCode::OK, json!({ "id": id, "title": title })),
         Err(e) => store_error(e),
     }
 }
