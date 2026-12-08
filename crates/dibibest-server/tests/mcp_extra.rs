@@ -11,7 +11,6 @@ use dibibest_server::auth::http::client;
 use dibibest_server::auth::provider::Provider;
 use dibibest_server::config::Config;
 use serde_json::{json, Value};
-use std::thread;
 use std::time::Duration;
 
 const APP: &str = "https://dibibest.codecora.dev";
@@ -675,17 +674,22 @@ async fn a_notification_logs_its_method_and_a_refusal_is_a_warning() {
         .await;
     assert_eq!(res.status(), 202);
     w.post("{}".into(), &[]).await; // no token: refused
-    // the refused call's log line is written when its response is produced; under load it can
-    // land just after the response future resolves, so poll the buffer briefly instead of
-    // reading it once (CI flake: left 1, right 2)
+                                    // the refused call's log line is written when its response is produced; under load it can
+                                    // land just after the response future resolves, so poll the buffer briefly instead of
+                                    // reading it once (CI flake: left 1, right 2)
     let mut mine: Vec<String> = Vec::new();
     for _ in 0..50 {
         let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        mine = log.lines().filter(|l| l.contains("mcp: status=")).map(String::from).collect();
+        mine = log
+            .lines()
+            .filter(|l| l.contains("mcp: status="))
+            .map(String::from)
+            .collect();
         if mine.len() >= 2 {
             break;
         }
-        thread::sleep(std::time::Duration::from_millis(20));
+        // tokio: yield instead of blocking the worker the log write needs
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(mine.len(), 2, "{}", mine.join("\n"));
     assert!(
