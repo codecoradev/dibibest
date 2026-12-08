@@ -55,6 +55,18 @@ pub struct Snapshot {
     pub created_at_ms: i64,
 }
 
+/// A project as the list returns it. `owner` is the identity that created it (a Gatehouse `sub`, or
+/// `local` for projects made by the server itself); `seq` is the length of the op log, `ops` the
+/// newest op number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub owner: String,
+    pub schema_version: u32,
+    pub seq: u64,
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum StoreError {
     #[error("project not found")]
@@ -82,21 +94,35 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// Projects, their op log and snapshots. Adapters are shared between threads.
 pub trait Store: Send + Sync {
     fn create_project(&self, id: &str, schema_version: u32) -> Result<()>;
-    /// Adds an op at the end of the log of `project`. The returned number is final: the op is durable.
-    fn append(&self, project: &str, op: OpInput) -> Result<Appended>;
+    /// Adds an op at the end of the log of the caller's `project`. The returned number is final: the op is durable.
+    fn append(&self, owner: &str, project: &str, op: OpInput) -> Result<Appended>;
     /// At most `limit` ops with a sequence number above `after`, in order.
-    fn ops_after(&self, project: &str, after: u64, limit: usize) -> Result<Vec<StoredOp>>;
+    fn ops_after(
+        &self,
+        owner: &str,
+        project: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredOp>>;
     /// The number of the newest op, 0 for an empty log.
-    fn latest_seq(&self, project: &str) -> Result<u64>;
+    fn latest_seq(&self, owner: &str, project: &str) -> Result<u64>;
     /// Keeps `state` as the snapshot at `seq`. `seq` must not be ahead of the log and must be newer than the
     /// latest snapshot. A snapshot never changes the log.
     fn save_snapshot(
         &self,
+        owner: &str,
         project: &str,
         seq: u64,
         state: &str,
         schema_version: u32,
     ) -> Result<()>;
     /// The snapshot with the highest `seq`, if any.
-    fn latest_snapshot(&self, project: &str) -> Result<Option<Snapshot>>;
+    fn latest_snapshot(&self, owner: &str, project: &str) -> Result<Option<Snapshot>>;
+    /// Deletes the project with its whole log and snapshots. `NotFound` for an unknown project or
+    /// one owned by someone else.
+    fn delete_project(&self, owner: &str, project: &str) -> Result<()>;
+    /// The projects of one owner, oldest first.
+    fn projects_of(&self, owner: &str) -> Result<Vec<ProjectSummary>>;
+    /// True when `owner` may read and write `project`: it exists and is theirs.
+    fn owner_is(&self, owner: &str, project: &str) -> bool;
 }

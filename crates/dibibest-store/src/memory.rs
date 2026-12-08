@@ -1,29 +1,60 @@
 //! The in-memory adapter: the reference for what a store does, and the double used in tests.
 
-use crate::{Appended, OpInput, Result, Snapshot, Store, StoreError, StoredOp};
+use crate::{Appended, OpInput, ProjectSummary, Result, Snapshot, Store, StoreError, StoredOp};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Default)]
 struct Project {
+    schema_version: u32,
+    created_at_ms: i64,
     ops: Vec<StoredOp>,
     snapshots: Vec<Snapshot>,
 }
 
+/// The key of a project: `(owner, id)` — the same id can exist for several owners.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProjectKey {
+    owner: String,
+    id: String,
+}
+
 #[derive(Default)]
 pub struct MemoryStore {
-    projects: Mutex<HashMap<String, Project>>,
+    projects: Mutex<HashMap<ProjectKey, Project>>,
 }
 
 impl MemoryStore {
     pub fn new() -> Self {
-        Self::default()
+        MemoryStore {
+            projects: Mutex::new(HashMap::new()),
+        }
     }
 
-    fn with<T>(&self, id: &str, f: impl FnOnce(&mut Project) -> Result<T>) -> Result<T> {
+    pub fn with_projects(projects: Vec<(&str, &str)>) -> Self
+    where
+        Self: Sized,
+    {
+        let store = MemoryStore::new();
+        for (id, owner) in projects {
+            store.create_project_for(id, 1, owner).unwrap();
+        }
+        store
+    }
+
+    fn with<T>(
+        &self,
+        owner: &str,
+        project: &str,
+        f: impl FnOnce(&mut Project) -> Result<T>,
+    ) -> Result<T> {
         let mut projects = self.projects.lock().unwrap();
-        f(projects.get_mut(id).ok_or(StoreError::NotFound)?)
+        f(projects
+            .get_mut(&ProjectKey {
+                owner: owner.to_string(),
+                id: project.to_string(),
+            })
+            .ok_or(StoreError::NotFound)?)
     }
 }
 
@@ -35,17 +66,12 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 impl Store for MemoryStore {
-    fn create_project(&self, id: &str, _schema_version: u32) -> Result<()> {
-        let mut projects = self.projects.lock().unwrap();
-        if projects.contains_key(id) {
-            return Err(StoreError::AlreadyExists);
-        }
-        projects.insert(id.to_string(), Project::default());
-        Ok(())
+    fn create_project(&self, id: &str, schema_version: u32) -> Result<()> {
+        self.create_project_for(id, schema_version, "local")
     }
 
-    fn append(&self, project: &str, op: OpInput) -> Result<Appended> {
-        self.with(project, |p| {
+    fn append(&self, owner: &str, project: &str, op: OpInput) -> Result<Appended> {
+        self.with(owner, project, |p| {
             if let Some(old) = p.ops.iter().find(|o| o.key == op.key) {
                 if old.actor != op.actor {
                     return Err(StoreError::KeyConflict("the key belongs to another actor"));
@@ -76,8 +102,14 @@ impl Store for MemoryStore {
         })
     }
 
-    fn ops_after(&self, project: &str, after: u64, limit: usize) -> Result<Vec<StoredOp>> {
-        self.with(project, |p| {
+    fn ops_after(
+        &self,
+        owner: &str,
+        project: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredOp>> {
+        self.with(owner, project, |p| {
             Ok(p.ops
                 .iter()
                 .filter(|o| o.seq > after)
@@ -87,18 +119,19 @@ impl Store for MemoryStore {
         })
     }
 
-    fn latest_seq(&self, project: &str) -> Result<u64> {
-        self.with(project, |p| Ok(p.ops.len() as u64))
+    fn latest_seq(&self, owner: &str, project: &str) -> Result<u64> {
+        self.with(owner, project, |p| Ok(p.ops.len() as u64))
     }
 
     fn save_snapshot(
         &self,
+        owner: &str,
         project: &str,
         seq: u64,
         state: &str,
         schema_version: u32,
     ) -> Result<()> {
-        self.with(project, |p| {
+        self.with(owner, project, |p| {
             if seq > p.ops.len() as u64 {
                 return Err(StoreError::SnapshotRefused(
                     "the snapshot is ahead of the log",
@@ -119,7 +152,67 @@ impl Store for MemoryStore {
         })
     }
 
-    fn latest_snapshot(&self, project: &str) -> Result<Option<Snapshot>> {
-        self.with(project, |p| Ok(p.snapshots.last().cloned()))
+    fn latest_snapshot(&self, owner: &str, project: &str) -> Result<Option<Snapshot>> {
+        self.with(owner, project, |p| Ok(p.snapshots.last().cloned()))
+    }
+
+    fn delete_project(&self, owner: &str, project: &str) -> Result<()> {
+        let mut projects = self.projects.lock().unwrap();
+        projects
+            .remove(&ProjectKey {
+                owner: owner.to_string(),
+                id: project.to_string(),
+            })
+            .ok_or(StoreError::NotFound)?;
+        Ok(())
+    }
+
+    fn projects_of(&self, owner: &str) -> Result<Vec<ProjectSummary>> {
+        let projects = self.projects.lock().unwrap();
+        let mut rows: Vec<ProjectSummary> = projects
+            .iter()
+            .filter(|(k, _)| k.owner == owner)
+            .map(|(k, p)| ProjectSummary {
+                id: k.id.clone(),
+                owner: k.owner.clone(),
+                schema_version: p.schema_version,
+                seq: p.ops.len() as u64,
+                created_at_ms: p.created_at_ms,
+            })
+            .collect();
+        rows.sort_by_key(|r| (r.created_at_ms, r.id.clone()));
+        Ok(rows)
+    }
+
+    fn owner_is(&self, owner: &str, project: &str) -> bool {
+        self.projects.lock().unwrap().contains_key(&ProjectKey {
+            owner: owner.to_string(),
+            id: project.to_string(),
+        })
+    }
+}
+
+impl MemoryStore {
+    /// Creates a project owned by `owner` (a Gatehouse `sub`, or `local`). The [`Store::create_project`]
+    /// default keeps `local` for the server's own projects.
+    pub fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
+        let mut projects = self.projects.lock().unwrap();
+        let key = ProjectKey {
+            owner: owner.to_string(),
+            id: id.to_string(),
+        };
+        if projects.contains_key(&key) {
+            return Err(StoreError::AlreadyExists);
+        }
+        projects.insert(
+            key,
+            Project {
+                schema_version,
+                created_at_ms: now_ms(),
+                ops: Vec::new(),
+                snapshots: Vec::new(),
+            },
+        );
+        Ok(())
     }
 }

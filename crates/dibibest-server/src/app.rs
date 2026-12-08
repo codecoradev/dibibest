@@ -1,7 +1,7 @@
 //! The router: probes, the modules, the web app, and the limits in front of all of it.
 
 use crate::limit::RateLimiter;
-use crate::{auth, live, mcp, static_files};
+use crate::{auth, live, mcp, projects, static_files};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -54,9 +54,10 @@ pub fn router(state: AppState) -> Router {
 pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
     Router::new()
         .merge(extra)
+        .merge(auth::routes())
+        .merge(projects::routes())
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .merge(auth::routes())
         .merge(mcp::routes())
         .merge(live::routes())
         .fallback(get(static_files::serve))
