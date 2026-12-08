@@ -13,7 +13,7 @@
 //! - The SQL stays portable (no rowid order, time as integer milliseconds), so a Postgres adapter stays possible.
 
 use crate::memory::now_ms;
-use crate::{Appended, OpInput, Result, Snapshot, Store, StoreError, StoredOp};
+use crate::{Appended, OpInput, ProjectSummary, Result, Snapshot, Store, StoreError, StoredOp};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -25,7 +25,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// `PRAGMA user_version` of the schema below. A database with a higher number is from a newer build.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_1: &str = "
 CREATE TABLE projects (
@@ -62,6 +62,13 @@ CREATE TABLE snapshots (
   created_at_ms  INTEGER NOT NULL,
   PRIMARY KEY (project_id, seq)
 );
+";
+
+/// v2 (issue #86): every project has exactly one owner. Existing rows (beta databases) belong to
+/// `local`, the server itself, so nothing a self-host already had is lost or orphaned.
+const MIGRATION_2: &str = "
+ALTER TABLE projects ADD COLUMN owner TEXT NOT NULL DEFAULT 'local';
+CREATE INDEX projects_owner ON projects(owner);
 ";
 
 #[derive(Debug, Clone)]
@@ -122,6 +129,7 @@ enum Work {
     Create {
         id: String,
         schema_version: u32,
+        owner: String,
     },
     Append {
         project: String,
@@ -132,6 +140,9 @@ enum Work {
         seq: u64,
         state: String,
         schema_version: u32,
+    },
+    Delete {
+        project: String,
     },
     Pragmas,
     Pause {
@@ -365,6 +376,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         ))
         .map_err(map_err)?;
     }
+    if version < 2 {
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;{MIGRATION_2}PRAGMA user_version = 2;COMMIT;"
+        ))
+        .map_err(map_err)?;
+    }
     Ok(())
 }
 
@@ -528,7 +545,11 @@ fn project_seq(conn: &Connection, id: &str) -> Result<u64> {
 
 fn execute(conn: &Connection, work: Work) -> Result<Reply> {
     match work {
-        Work::Create { id, schema_version } => {
+        Work::Create {
+            id,
+            schema_version,
+            owner,
+        } => {
             let exists: bool = conn
                 .query_row("SELECT 1 FROM projects WHERE id = ?1", [&id], |_| Ok(true))
                 .optional()
@@ -538,8 +559,8 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
                 return Err(StoreError::AlreadyExists);
             }
             conn.execute(
-                "INSERT INTO projects (id, schema_version, seq, created_at_ms) VALUES (?1, ?2, 0, ?3)",
-                params![id, schema_version, now_ms()],
+                "INSERT INTO projects (id, owner, schema_version, seq, created_at_ms) VALUES (?1, ?2, ?3, 0, ?4)",
+                params![id, owner, schema_version, now_ms()],
             )
             .map_err(map_err)?;
             Ok(Reply::Done)
@@ -617,6 +638,12 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
             .map_err(map_err)?;
             Ok(Reply::Done)
         }
+        Work::Delete { project } => {
+            // the log and the snapshots follow by ON DELETE CASCADE
+            conn.execute("DELETE FROM projects WHERE id = ?1", [&project])
+                .map_err(map_err)?;
+            Ok(Reply::Done)
+        }
         Work::Pragmas => {
             let journal_mode: String = conn
                 .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -637,13 +664,22 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
     }
 }
 
-impl Store for SqliteStore {
-    fn create_project(&self, id: &str, schema_version: u32) -> Result<()> {
+impl SqliteStore {
+    /// Creates a project owned by `owner` (a Gatehouse `sub`, or `local`). The [`Store::create_project`]
+    /// default keeps the old behaviour for the server's own projects.
+    pub fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
         self.submit(Work::Create {
             id: id.to_string(),
             schema_version,
+            owner: owner.to_string(),
         })
         .map(|_| ())
+    }
+}
+
+impl Store for SqliteStore {
+    fn create_project(&self, id: &str, schema_version: u32) -> Result<()> {
+        self.create_project_for(id, schema_version, "local")
     }
 
     fn append(&self, project: &str, op: OpInput) -> Result<Appended> {
@@ -728,6 +764,45 @@ impl Store for SqliteStore {
             )
             .optional()
         })
+    }
+
+    fn delete_project(&self, project: &str) -> Result<()> {
+        self.latest_seq(project)?; // NotFound for an unknown project
+        self.submit(Work::Delete {
+            project: project.to_string(),
+        })
+        .map(|_| ())
+    }
+
+    fn projects_of(&self, owner: &str) -> Result<Vec<ProjectSummary>> {
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT id, owner, schema_version, seq, created_at_ms FROM projects
+                 WHERE owner = ?1 ORDER BY created_at_ms, id",
+            )?;
+            let rows = stmt.query_map(params![owner], |r| {
+                Ok(ProjectSummary {
+                    id: r.get(0)?,
+                    owner: r.get(1)?,
+                    schema_version: r.get::<_, i64>(2)? as u32,
+                    seq: r.get::<_, i64>(3)? as u64,
+                    created_at_ms: r.get(4)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    fn owner_of(&self, project: &str) -> Result<String> {
+        // NotFound for an unknown project, like `latest_seq` does
+        self.latest_seq(project)?;
+        let owner: Option<String> = self.read(|c| {
+            c.query_row("SELECT owner FROM projects WHERE id = ?1", [project], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+        })?;
+        owner.ok_or(StoreError::NotFound)
     }
 }
 

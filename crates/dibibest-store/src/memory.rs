@@ -1,12 +1,14 @@
 //! The in-memory adapter: the reference for what a store does, and the double used in tests.
 
-use crate::{Appended, OpInput, Result, Snapshot, Store, StoreError, StoredOp};
+use crate::{Appended, OpInput, ProjectSummary, Result, Snapshot, Store, StoreError, StoredOp};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Default)]
 struct Project {
+    owner: String,
+    schema_version: u32,
+    created_at_ms: i64,
     ops: Vec<StoredOp>,
     snapshots: Vec<Snapshot>,
 }
@@ -18,12 +20,25 @@ pub struct MemoryStore {
 
 impl MemoryStore {
     pub fn new() -> Self {
-        Self::default()
+        MemoryStore {
+            projects: Mutex::new(HashMap::new()),
+        }
     }
 
-    fn with<T>(&self, id: &str, f: impl FnOnce(&mut Project) -> Result<T>) -> Result<T> {
+    pub fn with_projects(projects: Vec<(&str, &str)>) -> Self
+    where
+        Self: Sized,
+    {
+        let store = MemoryStore::new();
+        for (id, owner) in projects {
+            store.create_project_for(id, 1, owner).unwrap();
+        }
+        store
+    }
+
+    fn with<T>(&self, project: &str, f: impl FnOnce(&mut Project) -> Result<T>) -> Result<T> {
         let mut projects = self.projects.lock().unwrap();
-        f(projects.get_mut(id).ok_or(StoreError::NotFound)?)
+        f(projects.get_mut(project).ok_or(StoreError::NotFound)?)
     }
 }
 
@@ -35,13 +50,8 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 impl Store for MemoryStore {
-    fn create_project(&self, id: &str, _schema_version: u32) -> Result<()> {
-        let mut projects = self.projects.lock().unwrap();
-        if projects.contains_key(id) {
-            return Err(StoreError::AlreadyExists);
-        }
-        projects.insert(id.to_string(), Project::default());
-        Ok(())
+    fn create_project(&self, id: &str, schema_version: u32) -> Result<()> {
+        self.create_project_for(id, schema_version, "local")
     }
 
     fn append(&self, project: &str, op: OpInput) -> Result<Appended> {
@@ -121,5 +131,58 @@ impl Store for MemoryStore {
 
     fn latest_snapshot(&self, project: &str) -> Result<Option<Snapshot>> {
         self.with(project, |p| Ok(p.snapshots.last().cloned()))
+    }
+
+    fn delete_project(&self, project: &str) -> Result<()> {
+        let mut projects = self.projects.lock().unwrap();
+        projects.remove(project).ok_or(StoreError::NotFound)?;
+        Ok(())
+    }
+
+    fn projects_of(&self, owner: &str) -> Result<Vec<ProjectSummary>> {
+        let projects = self.projects.lock().unwrap();
+        let mut rows: Vec<ProjectSummary> = projects
+            .iter()
+            .filter(|(_, p)| p.owner == owner)
+            .map(|(id, p)| ProjectSummary {
+                id: id.clone(),
+                owner: p.owner.clone(),
+                schema_version: p.schema_version,
+                seq: p.ops.len() as u64,
+                created_at_ms: p.created_at_ms,
+            })
+            .collect();
+        rows.sort_by_key(|r| (r.created_at_ms, r.id.clone()));
+        Ok(rows)
+    }
+
+    fn owner_of(&self, project: &str) -> Result<String> {
+        let projects = self.projects.lock().unwrap();
+        projects
+            .get(project)
+            .map(|p| p.owner.clone())
+            .ok_or(StoreError::NotFound)
+    }
+}
+
+impl MemoryStore {
+    /// Creates a project owned by `owner` (a Gatehouse `sub`, or `local`). The [`Store::create_project`]
+    /// default keeps `local` for the server's own projects.
+    pub fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
+        let mut projects = self.projects.lock().unwrap();
+        if projects.contains_key(id) {
+            return Err(StoreError::AlreadyExists);
+        }
+        projects.insert(
+            id.to_string(),
+            Project {
+                owner: owner.to_string(),
+                schema_version,
+                created_at_ms: now_ms(),
+                ops: Vec::new(),
+                snapshots: Vec::new(),
+            },
+        );
+        Ok(())
     }
 }

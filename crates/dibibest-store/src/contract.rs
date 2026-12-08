@@ -193,6 +193,31 @@ pub fn a_snapshot_plus_the_log_after_it_restores_the_state<S: Store>(s: &S) {
     assert_eq!(rest.iter().map(|o| o.seq).collect::<Vec<_>>(), [4, 5]);
 }
 
+pub fn ownership_the_creator_is_listed_and_nothing_leaks_across_owners<S: Store>(s: &S) {
+    s.create_project("a", 1).unwrap();
+    s.append("a", op("k1", "u", "p")).unwrap();
+    s.append("a", op("k2", "u", "p")).unwrap();
+    assert_eq!(s.owner_of("a").unwrap(), "local");
+    let mine = s.projects_of("local").unwrap();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].id, "a");
+    assert_eq!(mine[0].seq, 2);
+    assert!(s.projects_of("someone-else").unwrap().is_empty());
+}
+
+pub fn delete_removes_the_log_and_the_snapshots_and_then_the_project_is_unknown<S: Store>(s: &S) {
+    s.create_project("a", 1).unwrap();
+    s.append("a", op("k1", "u", "p")).unwrap();
+    s.save_snapshot("a", 1, "state", 1).unwrap();
+    s.delete_project("a").unwrap();
+    assert_eq!(s.latest_seq("a"), Err(StoreError::NotFound));
+    assert_eq!(s.owner_of("a"), Err(StoreError::NotFound));
+    assert_eq!(s.latest_snapshot("a"), Err(StoreError::NotFound));
+    assert_eq!(s.delete_project("a"), Err(StoreError::NotFound));
+    // the id is free again
+    s.create_project("a", 1).unwrap();
+}
+
 /// Runs every case against a fresh store from `$make` (`fn() -> impl Store`): one `#[test]` per case.
 #[macro_export]
 macro_rules! store_contract {
@@ -212,7 +237,9 @@ macro_rules! store_contract {
             there_is_no_snapshot_until_one_is_saved_and_the_newest_wins,
             a_snapshot_ahead_of_the_log_or_not_newer_is_refused,
             a_snapshot_never_changes_the_log,
-            a_snapshot_plus_the_log_after_it_restores_the_state
+            a_snapshot_plus_the_log_after_it_restores_the_state,
+            ownership_the_creator_is_listed_and_nothing_leaks_across_owners,
+            delete_removes_the_log_and_the_snapshots_and_then_the_project_is_unknown
         );
     };
     (@each $make:path, $($case:ident),+ $(,)?) => {

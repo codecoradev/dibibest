@@ -55,6 +55,18 @@ pub struct Snapshot {
     pub created_at_ms: i64,
 }
 
+/// A project as the list returns it. `owner` is the identity that created it (a Gatehouse `sub`, or
+/// `local` for projects made by the server itself); `seq` is the length of the op log, `ops` the
+/// newest op number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub owner: String,
+    pub schema_version: u32,
+    pub seq: u64,
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum StoreError {
     #[error("project not found")]
@@ -99,4 +111,10 @@ pub trait Store: Send + Sync {
     ) -> Result<()>;
     /// The snapshot with the highest `seq`, if any.
     fn latest_snapshot(&self, project: &str) -> Result<Option<Snapshot>>;
+    /// Deletes the project with its whole log and snapshots. `NotFound` for an unknown project.
+    fn delete_project(&self, project: &str) -> Result<()>;
+    /// The projects of one owner, oldest first.
+    fn projects_of(&self, owner: &str) -> Result<Vec<ProjectSummary>>;
+    /// Who owns `project`; `NotFound` for an unknown project.
+    fn owner_of(&self, project: &str) -> Result<String>;
 }

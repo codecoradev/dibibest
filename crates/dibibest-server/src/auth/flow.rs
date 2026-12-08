@@ -38,12 +38,12 @@ pub fn routes() -> Router<AppState> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Session {
-    sub: String,
-    email: String,
+pub struct Session {
+    pub sub: String,
+    pub email: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    exp: i64,
+    pub name: Option<String>,
+    pub exp: i64,
 }
 
 #[derive(Serialize, Deserialize)]

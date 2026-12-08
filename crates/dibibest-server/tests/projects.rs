@@ -1,0 +1,191 @@
+//! The project storage routes (issue #86): sign-in decides who the projects belong to, and an
+//! unsigned caller gets nothing.
+
+mod common;
+use axum::body::Body;
+use axum::http::Request;
+use axum::Router;
+use common::*;
+use dibibest_server::app::{router, AppState};
+use dibibest_store::{SqliteStore, Store};
+use serde_json::Value;
+use std::sync::Arc;
+
+/// A fixture with sign-in on: an issuer and a session secret (no live provider needed — these
+/// routes only read the signed cookie).
+fn signed_in_fixture() -> Fixture {
+    let mut fx = fixture();
+    let secret = "x".repeat(16) + "session-secret-long-enough";
+    fx.config.oidc = Some(dibibest_server::config::Oidc {
+        issuer: "https://idp.test/api/auth".into(),
+        client_id: "dibibest-test".into(),
+        client_secret: "s3cret".into(),
+        session_secret: secret.clone(),
+        token_auth: dibibest_server::config::TokenAuth::Basic,
+    });
+    fx
+}
+
+/// A `dibibest_session` cookie for `sub` signed with the fixture's secret.
+fn session_cookie(fx: &Fixture, sub: &str) -> String {
+    let secret = fx.config.oidc.as_ref().unwrap().session_secret.clone();
+    let session = dibibest_server::auth::flow::Session {
+        sub: sub.into(),
+        email: format!("{sub}@example.com"),
+        name: None,
+        exp: 4_102_444_800, // 2100-01-01, far ahead
+    };
+    let token = dibibest_server::auth::session::sign(&secret, &session);
+    format!("dibibest_session={token}")
+}
+
+async fn json_request(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<String>,
+) -> (axum::http::StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(c) = cookie {
+        builder = builder.header("cookie", c);
+    }
+    let res = send(
+        app,
+        builder.body(Body::from(body.unwrap_or_default())).unwrap(),
+    )
+    .await;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let v = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, v)
+}
+
+#[tokio::test]
+async fn projects_answer_401_without_a_session() {
+    let fx = signed_in_fixture();
+    let app = app(&fx);
+    let (status, _) = json_request(&app, "GET", "/projects", None, None).await;
+    assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/projects",
+        None,
+        Some(r#"{ "id": "a" }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_project_is_created_listed_opened_and_owned() {
+    let fx = signed_in_fixture();
+    let cookie = session_cookie(&fx, "user-1");
+    let app = app(&fx);
+
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/projects",
+        Some(&cookie),
+        Some(r#"{ "id": "my-schema", "schemaVersion": 1 }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+
+    // the same id again is a conflict, also for its owner
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/projects",
+        Some(&cookie),
+        Some(r#"{ "id": "my-schema" }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+
+    // listed only for its owner
+    let (status, body) = json_request(&app, "GET", "/projects", Some(&cookie), None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(body["projects"][0]["id"], "my-schema");
+    let other = session_cookie(&fx, "user-2");
+    let (status, body) = json_request(&app, "GET", "/projects", Some(&other), None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body["projects"].as_array().unwrap().len(), 0);
+
+    // append one op, then open sees the log with the caller as its actor
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/projects/my-schema/ops",
+        Some(&cookie),
+        Some(r#"{ "key": "k1", "payload": "{}", "schemaVersion": 1 }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["seq"], 1);
+
+    let (status, body) =
+        json_request(&app, "GET", "/projects/my-schema", Some(&cookie), None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body["seq"], 1);
+    assert_eq!(body["ops"].as_array().unwrap().len(), 1);
+    assert_eq!(body["ops"][0]["actor"], "user-1");
+
+    // the other user cannot open, append to or delete it: 404, never a leak
+    for (method, uri, body) in [
+        ("GET", "/projects/my-schema", None),
+        (
+            "POST",
+            "/projects/my-schema/ops",
+            Some(r#"{ "key": "k2", "payload": "{}" }"#.into()),
+        ),
+        ("DELETE", "/projects/my-schema", None),
+    ] {
+        let (status, _) = json_request(&app, method, uri, Some(&other), body).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+
+    // the owner deletes it, and the id is free again
+    let (status, _) =
+        json_request(&app, "DELETE", "/projects/my-schema", Some(&cookie), None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let (status, _) = json_request(&app, "GET", "/projects/my-schema", Some(&cookie), None).await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_invalid_id_is_refused() {
+    let fx = signed_in_fixture();
+    let cookie = session_cookie(&fx, "user-1");
+    let app = app(&fx);
+    for bad in ["", "a/b", "x".repeat(200).as_str()] {
+        let body = serde_json::json!({ "id": bad }).to_string();
+        let (status, _) = json_request(&app, "POST", "/projects", Some(&cookie), Some(body)).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "id {bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_server_its_own_projects_stay_local_and_are_not_listed() {
+    let fx = signed_in_fixture();
+    std::fs::create_dir_all(&fx.config.data_dir).unwrap();
+    let store = SqliteStore::open(fx.config.data_dir.join("dibibest.db")).unwrap();
+    store.create_project("server-own", 1).unwrap();
+    let app = router(AppState::new(Arc::new(store), &fx.config));
+    let cookie = session_cookie(&fx, "user-1");
+    let (status, body) = json_request(&app, "GET", "/projects", Some(&cookie), None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body["projects"].as_array().unwrap().len(), 0, "{body}");
+}
