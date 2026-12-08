@@ -46,7 +46,7 @@ async fn readyz_is_503_when_the_disk_is_full() {
             payload: big.clone(),
             schema_version: 1,
         };
-        match store.append("a", op) {
+        match store.append("local", "a", op) {
             Ok(_) => {}
             Err(StoreError::Full) => break,
             Err(e) => panic!("{e:?}"),

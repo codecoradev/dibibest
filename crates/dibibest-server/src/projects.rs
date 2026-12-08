@@ -13,7 +13,7 @@
 
 use crate::app::AppState;
 use crate::auth::session::{verify, SESSION_COOKIE};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -111,6 +111,18 @@ async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
     res
 }
 
+/// The open page: the ops after `after`, at most `limit` (capped).
+#[derive(Deserialize)]
+struct PageQuery {
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+/// How many ops one `GET /projects/{id}` returns at most (then page with `?after=`).
+const MAX_PAGE_LIMIT: usize = 500;
+/// The default page size.
+const DEFAULT_PAGE_LIMIT: usize = 200;
+
 #[derive(Deserialize)]
 struct CreateBody {
     id: String,
@@ -146,6 +158,7 @@ async fn create(
         .create_project_for(id, body.schema_version, &user)
     {
         Ok(()) => json_response(StatusCode::CREATED, json!({ "id": id })),
+        // only the caller's own id can conflict; another owner's id is invisible to them
         Err(e) => store_error(e),
     }
 }
@@ -156,6 +169,7 @@ async fn open(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(page): Query<PageQuery>,
 ) -> Response {
     let Some(user) = current_user(&state, &headers) else {
         return json_response(
@@ -163,26 +177,27 @@ async fn open(
             json!({ "error": "sign in to use projects" }),
         );
     };
-    if let Err(e) = state.store.owner_of(&id) {
-        return store_error(e);
-    }
-    let owner = state.store.owner_of(&id).unwrap_or_default();
-    if owner != user {
+    if !state.store.owner_is(&user, &id) {
+        // a foreign project is 404, never a leak
         return json_response(
             StatusCode::NOT_FOUND,
             json!({ "error": "project not found" }),
         );
     }
-    let snapshot = match state.store.latest_snapshot(&id) {
+    let snapshot = match state.store.latest_snapshot(&user, &id) {
         Ok(s) => s,
         Err(e) => return store_error(e),
     };
-    let after = snapshot.as_ref().map_or(0, |s| s.seq);
-    let ops = match state.store.ops_after(&id, after, usize::MAX) {
+    let after = page
+        .after
+        .or_else(|| snapshot.as_ref().map(|s| s.seq))
+        .unwrap_or(0);
+    let limit = page.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT);
+    let ops = match state.store.ops_after(&user, &id, after, limit) {
         Ok(o) => o,
         Err(e) => return store_error(e),
     };
-    let latest_seq = match state.store.latest_seq(&id) {
+    let latest_seq = match state.store.latest_seq(&user, &id) {
         Ok(s) => s,
         Err(e) => return store_error(e),
     };
@@ -203,6 +218,9 @@ async fn open(
                 "payload": o.payload,
                 "schemaVersion": o.schema_version,
             })).collect::<Vec<_>>(),
+            "opsAfter": after,
+            "opsLimit": limit,
+            "hasMore": ops.last().is_some_and(|last| latest_seq > last.seq),
         }),
     )
 }
@@ -228,11 +246,8 @@ async fn append_op(
             json!({ "error": "sign in to use projects" }),
         );
     };
-    if let Err(e) = state.store.owner_of(&id) {
-        return store_error(e);
-    }
-    let owner = state.store.owner_of(&id).unwrap_or_default();
-    if owner != user {
+    if !state.store.owner_is(&user, &id) {
+        // a foreign project is 404, never a leak
         return json_response(
             StatusCode::NOT_FOUND,
             json!({ "error": "project not found" }),
@@ -244,7 +259,7 @@ async fn append_op(
         payload: body.payload,
         schema_version: body.schema_version,
     };
-    match state.store.append(&id, input) {
+    match state.store.append(&user, &id, input) {
         Ok(a) => json_response(
             StatusCode::OK,
             json!({ "seq": a.seq, "duplicate": a.duplicate }),
@@ -265,18 +280,13 @@ async fn delete(
             json!({ "error": "sign in to use projects" }),
         );
     };
-    if let Err(e) = state.store.owner_of(&id) {
-        return store_error(e);
-    }
-    let owner = state.store.owner_of(&id).unwrap_or_default();
-    if owner != user {
-        return json_response(
+    match state.store.delete_project(&user, &id) {
+        Ok(()) => json_response(StatusCode::OK, json!({ "deleted": id })),
+        // a foreign project is 404, never a leak
+        Err(StoreError::NotFound) => json_response(
             StatusCode::NOT_FOUND,
             json!({ "error": "project not found" }),
-        );
-    }
-    match state.store.delete_project(&id) {
-        Ok(()) => json_response(StatusCode::OK, json!({ "deleted": id })),
+        ),
         Err(e) => store_error(e),
     }
 }

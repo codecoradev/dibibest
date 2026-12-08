@@ -25,7 +25,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// `PRAGMA user_version` of the schema below. A database with a higher number is from a newer build.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_1: &str = "
 CREATE TABLE projects (
@@ -69,6 +69,62 @@ CREATE TABLE snapshots (
 const MIGRATION_2: &str = "
 ALTER TABLE projects ADD COLUMN owner TEXT NOT NULL DEFAULT 'local';
 CREATE INDEX projects_owner ON projects(owner);
+";
+
+/// v3: an id belongs to one owner — the pair `(owner, id)` is the key, so two people can both
+/// have `my-schema` and a create can never probe or squat another owner's id. The three tables
+/// are rebuilt with composite keys; the rows carry over.
+const MIGRATION_3: &str = "
+ALTER TABLE projects RENAME TO projects_v2;
+ALTER TABLE ops RENAME TO ops_v2;
+ALTER TABLE snapshots RENAME TO snapshots_v2;
+DROP TRIGGER ops_append_only;
+CREATE TABLE projects (
+  owner          TEXT NOT NULL,
+  id             TEXT NOT NULL,
+  schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+  seq            INTEGER NOT NULL DEFAULT 0,
+  created_at_ms  INTEGER NOT NULL,
+  PRIMARY KEY (owner, id)
+);
+CREATE TABLE ops (
+  owner           TEXT NOT NULL,
+  id              TEXT NOT NULL,
+  seq             INTEGER NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  actor           TEXT NOT NULL,
+  payload         TEXT NOT NULL,
+  schema_version  INTEGER NOT NULL CHECK (schema_version >= 1),
+  created_at_ms   INTEGER NOT NULL,
+  PRIMARY KEY (owner, id, seq),
+  UNIQUE (owner, id, idempotency_key),
+  FOREIGN KEY (owner, id) REFERENCES projects(owner, id) ON DELETE CASCADE
+);
+CREATE TRIGGER ops_append_only BEFORE UPDATE ON ops
+BEGIN
+  SELECT RAISE(ABORT, 'ops are append-only');
+END;
+CREATE TABLE snapshots (
+  owner          TEXT NOT NULL,
+  id             TEXT NOT NULL,
+  seq            INTEGER NOT NULL,
+  state          TEXT NOT NULL,
+  schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+  created_at_ms  INTEGER NOT NULL,
+  PRIMARY KEY (owner, id, seq),
+  FOREIGN KEY (owner, id) REFERENCES projects(owner, id) ON DELETE CASCADE
+);
+INSERT INTO projects (owner, id, schema_version, seq, created_at_ms)
+  SELECT owner, id, schema_version, seq, created_at_ms FROM projects_v2;
+INSERT INTO ops (owner, id, seq, idempotency_key, actor, payload, schema_version, created_at_ms)
+  SELECT p.owner, v.project_id, v.seq, v.idempotency_key, v.actor, v.payload, v.schema_version, v.created_at_ms
+  FROM ops_v2 v JOIN projects_v2 p ON p.id = v.project_id;
+INSERT INTO snapshots (owner, id, seq, state, schema_version, created_at_ms)
+  SELECT p.owner, v.project_id, v.seq, v.state, v.schema_version, v.created_at_ms
+  FROM snapshots_v2 v JOIN projects_v2 p ON p.id = v.project_id;
+DROP TABLE ops_v2;
+DROP TABLE snapshots_v2;
+DROP TABLE projects_v2;
 ";
 
 #[derive(Debug, Clone)]
@@ -132,16 +188,19 @@ enum Work {
         owner: String,
     },
     Append {
+        owner: String,
         project: String,
         op: OpInput,
     },
     Snapshot {
+        owner: String,
         project: String,
         seq: u64,
         state: String,
         schema_version: u32,
     },
     Delete {
+        owner: String,
         project: String,
     },
     Pragmas,
@@ -382,6 +441,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         ))
         .map_err(map_err)?;
     }
+    if version < 3 {
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;{MIGRATION_3}PRAGMA user_version = 3;COMMIT;"
+        ))
+        .map_err(map_err)?;
+    }
     Ok(())
 }
 
@@ -535,9 +600,13 @@ fn run_batch(conn: &Connection, batch: Vec<Job>, shared: &Shared) {
     }
 }
 
-fn project_seq(conn: &Connection, id: &str) -> Result<u64> {
+fn project_seq(conn: &Connection, owner: &str, id: &str) -> Result<u64> {
     let seq: Option<i64> = conn
-        .query_row("SELECT seq FROM projects WHERE id = ?1", [id], |r| r.get(0))
+        .query_row(
+            "SELECT seq FROM projects WHERE owner = ?1 AND id = ?2",
+            params![owner, id],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(map_err)?;
     seq.map(|n| n as u64).ok_or(StoreError::NotFound)
@@ -551,7 +620,11 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
             owner,
         } => {
             let exists: bool = conn
-                .query_row("SELECT 1 FROM projects WHERE id = ?1", [&id], |_| Ok(true))
+                .query_row(
+                    "SELECT 1 FROM projects WHERE owner = ?1 AND id = ?2",
+                    params![owner, id],
+                    |_| Ok(true),
+                )
                 .optional()
                 .map_err(map_err)?
                 .unwrap_or(false);
@@ -559,18 +632,18 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
                 return Err(StoreError::AlreadyExists);
             }
             conn.execute(
-                "INSERT INTO projects (id, owner, schema_version, seq, created_at_ms) VALUES (?1, ?2, ?3, 0, ?4)",
-                params![id, owner, schema_version, now_ms()],
+                "INSERT INTO projects (owner, id, schema_version, seq, created_at_ms) VALUES (?1, ?2, ?3, 0, ?4)",
+                params![owner, id, schema_version, now_ms()],
             )
             .map_err(map_err)?;
             Ok(Reply::Done)
         }
-        Work::Append { project, op } => {
-            let seq = project_seq(conn, &project)?;
+        Work::Append { owner, project, op } => {
+            let seq = project_seq(conn, &owner, &project)?;
             let old: Option<(i64, String, String)> = conn
                 .query_row(
-                    "SELECT seq, actor, payload FROM ops WHERE project_id = ?1 AND idempotency_key = ?2",
-                    params![project, op.key],
+                    "SELECT seq, actor, payload FROM ops WHERE owner = ?1 AND id = ?2 AND idempotency_key = ?3",
+                    params![owner, project, op.key],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
@@ -591,14 +664,14 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
             }
             let next = seq + 1;
             conn.execute(
-                "INSERT INTO ops (project_id, seq, idempotency_key, actor, payload, schema_version, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![project, to_i64(next), op.key, op.actor, op.payload, op.schema_version, now_ms()],
+                "INSERT INTO ops (owner, id, seq, idempotency_key, actor, payload, schema_version, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![owner, project, to_i64(next), op.key, op.actor, op.payload, op.schema_version, now_ms()],
             )
             .map_err(map_err)?;
             conn.execute(
-                "UPDATE projects SET seq = ?2 WHERE id = ?1",
-                params![project, to_i64(next)],
+                "UPDATE projects SET seq = ?3 WHERE owner = ?1 AND id = ?2",
+                params![owner, project, to_i64(next)],
             )
             .map_err(map_err)?;
             Ok(Reply::Appended(Appended {
@@ -607,12 +680,13 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
             }))
         }
         Work::Snapshot {
+            owner,
             project,
             seq,
             state,
             schema_version,
         } => {
-            let latest = project_seq(conn, &project)?;
+            let latest = project_seq(conn, &owner, &project)?;
             if seq > latest {
                 return Err(StoreError::SnapshotRefused(
                     "the snapshot is ahead of the log",
@@ -620,8 +694,8 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
             }
             let newest: Option<i64> = conn
                 .query_row(
-                    "SELECT MAX(seq) FROM snapshots WHERE project_id = ?1",
-                    [&project],
+                    "SELECT MAX(seq) FROM snapshots WHERE owner = ?1 AND id = ?2",
+                    params![owner, project],
                     |r| r.get(0),
                 )
                 .map_err(map_err)?;
@@ -631,17 +705,20 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
                 ));
             }
             conn.execute(
-                "INSERT INTO snapshots (project_id, seq, state, schema_version, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![project, to_i64(seq), state, schema_version, now_ms()],
+                "INSERT INTO snapshots (owner, id, seq, state, schema_version, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![owner, project, to_i64(seq), state, schema_version, now_ms()],
             )
             .map_err(map_err)?;
             Ok(Reply::Done)
         }
-        Work::Delete { project } => {
+        Work::Delete { owner, project } => {
             // the log and the snapshots follow by ON DELETE CASCADE
-            conn.execute("DELETE FROM projects WHERE id = ?1", [&project])
-                .map_err(map_err)?;
+            conn.execute(
+                "DELETE FROM projects WHERE owner = ?1 AND id = ?2",
+                params![owner, project],
+            )
+            .map_err(map_err)?;
             Ok(Reply::Done)
         }
         Work::Pragmas => {
@@ -682,8 +759,9 @@ impl Store for SqliteStore {
         self.create_project_for(id, schema_version, "local")
     }
 
-    fn append(&self, project: &str, op: OpInput) -> Result<Appended> {
+    fn append(&self, owner: &str, project: &str, op: OpInput) -> Result<Appended> {
         match self.submit(Work::Append {
+            owner: owner.to_string(),
             project: project.to_string(),
             op,
         })? {
@@ -692,15 +770,22 @@ impl Store for SqliteStore {
         }
     }
 
-    fn ops_after(&self, project: &str, after: u64, limit: usize) -> Result<Vec<StoredOp>> {
-        self.latest_seq(project)?; // NotFound for an unknown project
+    fn ops_after(
+        &self,
+        owner: &str,
+        project: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredOp>> {
+        self.latest_seq(owner, project)?; // NotFound for an unknown project
         self.read(|c| {
             let mut stmt = c.prepare_cached(
                 "SELECT seq, idempotency_key, actor, payload, schema_version, created_at_ms
-                 FROM ops WHERE project_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+                 FROM ops WHERE owner = ?1 AND id = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4",
             )?;
             let rows = stmt.query_map(
                 params![
+                    owner,
                     project,
                     to_i64(after),
                     i64::try_from(limit).unwrap_or(i64::MAX)
@@ -720,11 +805,13 @@ impl Store for SqliteStore {
         })
     }
 
-    fn latest_seq(&self, project: &str) -> Result<u64> {
+    fn latest_seq(&self, owner: &str, project: &str) -> Result<u64> {
         let found: Option<i64> = self.read(|c| {
-            c.query_row("SELECT seq FROM projects WHERE id = ?1", [project], |r| {
-                r.get(0)
-            })
+            c.query_row(
+                "SELECT seq FROM projects WHERE owner = ?1 AND id = ?2",
+                params![owner, project],
+                |r| r.get(0),
+            )
             .optional()
         })?;
         found.map(|n| n as u64).ok_or(StoreError::NotFound)
@@ -732,12 +819,14 @@ impl Store for SqliteStore {
 
     fn save_snapshot(
         &self,
+        owner: &str,
         project: &str,
         seq: u64,
         state: &str,
         schema_version: u32,
     ) -> Result<()> {
         self.submit(Work::Snapshot {
+            owner: owner.to_string(),
             project: project.to_string(),
             seq,
             state: state.to_string(),
@@ -746,13 +835,13 @@ impl Store for SqliteStore {
         .map(|_| ())
     }
 
-    fn latest_snapshot(&self, project: &str) -> Result<Option<Snapshot>> {
-        self.latest_seq(project)?;
+    fn latest_snapshot(&self, owner: &str, project: &str) -> Result<Option<Snapshot>> {
+        self.latest_seq(owner, project)?;
         self.read(|c| {
             c.query_row(
                 "SELECT seq, state, schema_version, created_at_ms FROM snapshots
-                 WHERE project_id = ?1 ORDER BY seq DESC LIMIT 1",
-                [project],
+                 WHERE owner = ?1 AND id = ?2 ORDER BY seq DESC LIMIT 1",
+                params![owner, project],
                 |r| {
                     Ok(Snapshot {
                         seq: r.get::<_, i64>(0)? as u64,
@@ -766,9 +855,13 @@ impl Store for SqliteStore {
         })
     }
 
-    fn delete_project(&self, project: &str) -> Result<()> {
-        self.latest_seq(project)?; // NotFound for an unknown project
+    fn delete_project(&self, owner: &str, project: &str) -> Result<()> {
+        // NotFound for an unknown project or one owned by someone else
+        if !self.owner_is(owner, project) {
+            return Err(StoreError::NotFound);
+        }
         self.submit(Work::Delete {
+            owner: owner.to_string(),
             project: project.to_string(),
         })
         .map(|_| ())
@@ -795,7 +888,7 @@ impl Store for SqliteStore {
 
     fn owner_of(&self, project: &str) -> Result<String> {
         // NotFound for an unknown project, like `latest_seq` does
-        self.latest_seq(project)?;
+        self.latest_seq("local", project)?;
         let owner: Option<String> = self.read(|c| {
             c.query_row("SELECT owner FROM projects WHERE id = ?1", [project], |r| {
                 r.get::<_, String>(0)
@@ -803,6 +896,18 @@ impl Store for SqliteStore {
             .optional()
         })?;
         owner.ok_or(StoreError::NotFound)
+    }
+
+    fn owner_is(&self, owner: &str, project: &str) -> bool {
+        self.read(|c| {
+            c.query_row(
+                "SELECT 1 FROM projects WHERE owner = ?1 AND id = ?2",
+                params![owner, project],
+                |_| Ok(true),
+            )
+            .optional()
+        })
+        .is_ok_and(|o| o.is_some())
     }
 }
 

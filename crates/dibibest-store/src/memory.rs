@@ -54,7 +54,8 @@ impl Store for MemoryStore {
         self.create_project_for(id, schema_version, "local")
     }
 
-    fn append(&self, project: &str, op: OpInput) -> Result<Appended> {
+    fn append(&self, owner: &str, project: &str, op: OpInput) -> Result<Appended> {
+        let _ = owner; // the memory adapter does not police the actor; the contract tests do
         self.with(project, |p| {
             if let Some(old) = p.ops.iter().find(|o| o.key == op.key) {
                 if old.actor != op.actor {
@@ -86,7 +87,13 @@ impl Store for MemoryStore {
         })
     }
 
-    fn ops_after(&self, project: &str, after: u64, limit: usize) -> Result<Vec<StoredOp>> {
+    fn ops_after(
+        &self,
+        _owner: &str,
+        project: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredOp>> {
         self.with(project, |p| {
             Ok(p.ops
                 .iter()
@@ -97,12 +104,13 @@ impl Store for MemoryStore {
         })
     }
 
-    fn latest_seq(&self, project: &str) -> Result<u64> {
+    fn latest_seq(&self, _owner: &str, project: &str) -> Result<u64> {
         self.with(project, |p| Ok(p.ops.len() as u64))
     }
 
     fn save_snapshot(
         &self,
+        _owner: &str,
         project: &str,
         seq: u64,
         state: &str,
@@ -129,12 +137,15 @@ impl Store for MemoryStore {
         })
     }
 
-    fn latest_snapshot(&self, project: &str) -> Result<Option<Snapshot>> {
+    fn latest_snapshot(&self, _owner: &str, project: &str) -> Result<Option<Snapshot>> {
         self.with(project, |p| Ok(p.snapshots.last().cloned()))
     }
 
-    fn delete_project(&self, project: &str) -> Result<()> {
+    fn delete_project(&self, owner: &str, project: &str) -> Result<()> {
         let mut projects = self.projects.lock().unwrap();
+        if projects.get(project).is_none_or(|p| p.owner != owner) {
+            return Err(StoreError::NotFound);
+        }
         projects.remove(project).ok_or(StoreError::NotFound)?;
         Ok(())
     }
@@ -163,6 +174,14 @@ impl Store for MemoryStore {
             .map(|p| p.owner.clone())
             .ok_or(StoreError::NotFound)
     }
+
+    fn owner_is(&self, owner: &str, project: &str) -> bool {
+        self.projects
+            .lock()
+            .unwrap()
+            .get(project)
+            .is_some_and(|p| p.owner == owner)
+    }
 }
 
 impl MemoryStore {
@@ -170,7 +189,10 @@ impl MemoryStore {
     /// default keeps `local` for the server's own projects.
     pub fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
         let mut projects = self.projects.lock().unwrap();
-        if projects.contains_key(id) {
+        if projects
+            .iter()
+            .any(|(pid, p)| pid.as_str() == id && p.owner == owner)
+        {
             return Err(StoreError::AlreadyExists);
         }
         projects.insert(

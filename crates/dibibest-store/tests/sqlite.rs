@@ -28,23 +28,26 @@ impl Store for Tmp {
     fn create_project(&self, id: &str, v: u32) -> Result<()> {
         self.store.create_project(id, v)
     }
-    fn append(&self, p: &str, o: OpInput) -> Result<Appended> {
-        self.store.append(p, o)
+    fn append(&self, o: &str, p: &str, op: OpInput) -> Result<Appended> {
+        self.store.append(o, p, op)
     }
-    fn ops_after(&self, p: &str, a: u64, l: usize) -> Result<Vec<StoredOp>> {
-        self.store.ops_after(p, a, l)
+    fn ops_after(&self, o: &str, p: &str, a: u64, l: usize) -> Result<Vec<StoredOp>> {
+        self.store.ops_after(o, p, a, l)
     }
-    fn latest_seq(&self, p: &str) -> Result<u64> {
-        self.store.latest_seq(p)
+    fn latest_seq(&self, o: &str, p: &str) -> Result<u64> {
+        self.store.latest_seq(o, p)
     }
-    fn save_snapshot(&self, p: &str, s: u64, st: &str, v: u32) -> Result<()> {
-        self.store.save_snapshot(p, s, st, v)
+    fn save_snapshot(&self, o: &str, p: &str, s: u64, st: &str, v: u32) -> Result<()> {
+        self.store.save_snapshot(o, p, s, st, v)
     }
-    fn latest_snapshot(&self, p: &str) -> Result<Option<Snapshot>> {
-        self.store.latest_snapshot(p)
+    fn latest_snapshot(&self, o: &str, p: &str) -> Result<Option<Snapshot>> {
+        self.store.latest_snapshot(o, p)
     }
-    fn delete_project(&self, p: &str) -> Result<()> {
-        self.store.delete_project(p)
+    fn delete_project(&self, o: &str, p: &str) -> Result<()> {
+        self.store.delete_project(o, p)
+    }
+    fn owner_is(&self, o: &str, p: &str) -> bool {
+        self.store.owner_is(o, p)
     }
     fn projects_of(&self, o: &str) -> Result<Vec<dibibest_store::ProjectSummary>> {
         self.store.projects_of(o)
@@ -110,7 +113,7 @@ fn many_producers_get_no_busy_and_every_acked_op_survives_a_reopen() {
                         let project = format!("p{}", (t + i) % 4);
                         let key = format!("t{t}-{i}");
                         let got = store
-                            .append(&project, op(&key, "u", &format!("payload {key}")))
+                            .append("local", &project, op(&key, "u", &format!("payload {key}")))
                             .expect("no busy, no error");
                         acked.lock().unwrap().push((project, got.seq, key));
                     }
@@ -121,14 +124,16 @@ fn many_producers_get_no_busy_and_every_acked_op_survives_a_reopen() {
     let store = open_at(dir.path());
     let mut total = 0;
     for p in 0..4 {
-        let ops = store.ops_after(&format!("p{p}"), 0, 100_000).unwrap();
+        let ops = store
+            .ops_after("local", &format!("p{p}"), 0, 100_000)
+            .unwrap();
         let seqs: Vec<u64> = ops.iter().map(|o| o.seq).collect();
         assert_eq!(seqs, (1..=ops.len() as u64).collect::<Vec<_>>(), "gap-free");
         total += ops.len();
     }
     assert_eq!(total, 2400);
     for (project, seq, key) in acked.into_inner().unwrap() {
-        let ops = store.ops_after(&project, seq - 1, 1).unwrap();
+        let ops = store.ops_after("local", &project, seq - 1, 1).unwrap();
         assert_eq!(ops[0].key, key);
     }
 }
@@ -144,7 +149,9 @@ fn jobs_waiting_in_the_queue_are_written_in_one_transaction() {
         for i in 0..50 {
             let store = &store;
             sc.spawn(move || {
-                store.append("a", op(&format!("k{i}"), "u", "x")).unwrap();
+                store
+                    .append("local", "a", op(&format!("k{i}"), "u", "x"))
+                    .unwrap();
             });
         }
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -161,7 +168,7 @@ fn jobs_waiting_in_the_queue_are_written_in_one_transaction() {
         "50 queued jobs took {} commits",
         after.commits - before.commits
     );
-    assert_eq!(store.latest_seq("a").unwrap(), 50);
+    assert_eq!(store.latest_seq("local", "a").unwrap(), 50);
 }
 
 #[test]
@@ -178,7 +185,9 @@ fn a_full_queue_answers_busy_and_writes_nothing() {
         for i in 0..2 {
             let store = &store;
             sc.spawn(move || {
-                store.append("a", op(&format!("k{i}"), "u", "x")).unwrap();
+                store
+                    .append("local", "a", op(&format!("k{i}"), "u", "x"))
+                    .unwrap();
             });
         }
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -186,12 +195,12 @@ fn a_full_queue_answers_busy_and_writes_nothing() {
             assert!(Instant::now() < deadline, "jobs never queued");
             thread::sleep(Duration::from_millis(5));
         }
-        let refused = store.append("a", op("late", "u", "x"));
+        let refused = store.append("local", "a", op("late", "u", "x"));
         assert_eq!(refused, Err(StoreError::Busy));
         drop(pause);
     });
-    assert_eq!(store.latest_seq("a").unwrap(), 2);
-    let again = store.append("a", op("late", "u", "x")).unwrap();
+    assert_eq!(store.latest_seq("local", "a").unwrap(), 2);
+    let again = store.append("local", "a", op("late", "u", "x")).unwrap();
     assert!(
         !again.duplicate,
         "the refused op must not have been written"
@@ -211,7 +220,7 @@ fn a_full_disk_goes_read_only_and_reads_keep_working() {
     let big = "x".repeat(50_000);
     let mut written = 0;
     let err = loop {
-        match store.append("a", op(&format!("k{written}"), "u", &big)) {
+        match store.append("local", "a", op(&format!("k{written}"), "u", &big)) {
             Ok(_) => written += 1,
             Err(e) => break e,
         }
@@ -219,8 +228,11 @@ fn a_full_disk_goes_read_only_and_reads_keep_working() {
     };
     assert_eq!(err, StoreError::Full);
     assert!(store.read_only());
-    assert_eq!(store.ops_after("a", 0, 10_000).unwrap().len(), written);
-    assert_eq!(store.latest_seq("a").unwrap(), written as u64);
+    assert_eq!(
+        store.ops_after("local", "a", 0, 10_000).unwrap().len(),
+        written
+    );
+    assert_eq!(store.latest_seq("local", "a").unwrap(), written as u64);
 }
 
 #[test]
@@ -228,12 +240,12 @@ fn a_refused_job_does_not_fail_the_jobs_written_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_at(dir.path());
     store.create_project("a", 1).unwrap();
-    store.append("a", op("dup", "alice", "x")).unwrap();
+    store.append("local", "a", op("dup", "alice", "x")).unwrap();
     let pause = store.pause_writer();
     let (good, bad) = thread::scope(|sc| {
         let s = &store;
-        let bad = sc.spawn(move || s.append("a", op("dup", "bob", "x")));
-        let good = sc.spawn(move || s.append("a", op("fresh", "bob", "y")));
+        let bad = sc.spawn(move || s.append("local", "a", op("dup", "bob", "x")));
+        let good = sc.spawn(move || s.append("local", "a", op("fresh", "bob", "y")));
         let deadline = Instant::now() + Duration::from_secs(10);
         while store.stats().queued < 2 {
             assert!(Instant::now() < deadline, "jobs never queued");
@@ -251,7 +263,7 @@ fn an_op_cannot_be_changed_after_it_was_written() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_at(dir.path());
     store.create_project("a", 1).unwrap();
-    store.append("a", op("k", "u", "x")).unwrap();
+    store.append("local", "a", op("k", "u", "x")).unwrap();
     let raw = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
     let err = raw.execute("UPDATE ops SET payload = 'y'", []).unwrap_err();
     assert!(err.to_string().contains("append-only"), "{err}");
@@ -263,11 +275,15 @@ fn a_database_from_a_newer_version_is_refused_and_an_older_one_is_kept() {
     {
         let store = open_at(dir.path());
         store.create_project("a", 1).unwrap();
-        store.append("a", op("k", "u", "x")).unwrap();
+        store.append("local", "a", op("k", "u", "x")).unwrap();
     }
     {
         let store = open_at(dir.path());
-        assert_eq!(store.latest_seq("a").unwrap(), 1, "a reopen keeps the data");
+        assert_eq!(
+            store.latest_seq("local", "a").unwrap(),
+            1,
+            "a reopen keeps the data"
+        );
     }
     let raw = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
     raw.pragma_update(None, "user_version", 999).unwrap();
@@ -286,25 +302,29 @@ fn a_backup_restores_to_the_same_log_and_snapshot() {
     store.create_project("a", 1).unwrap();
     for i in 1..=10 {
         store
-            .append("a", op(&format!("k{i}"), "u", &format!("p{i}")))
+            .append("local", "a", op(&format!("k{i}"), "u", &format!("p{i}")))
             .unwrap();
     }
-    store.save_snapshot("a", 6, "state-6", 1).unwrap();
+    store.save_snapshot("local", "a", 6, "state-6", 1).unwrap();
     let backup = dir.path().join("backup.db");
     store.backup_to(&backup).unwrap();
     // The live store keeps going after the backup.
-    store.append("a", op("k11", "u", "p11")).unwrap();
+    store.append("local", "a", op("k11", "u", "p11")).unwrap();
 
     let restored_dir = tempfile::tempdir().unwrap();
     std::fs::copy(&backup, restored_dir.path().join("s.db")).unwrap();
     let restored = open_at(restored_dir.path());
-    assert_eq!(restored.latest_seq("a").unwrap(), 10);
+    assert_eq!(restored.latest_seq("local", "a").unwrap(), 10);
     assert_eq!(
-        restored.ops_after("a", 0, 100).unwrap(),
-        store.ops_after("a", 0, 10).unwrap()
+        restored.ops_after("local", "a", 0, 100).unwrap(),
+        store.ops_after("local", "a", 0, 10).unwrap()
     );
     assert_eq!(
-        restored.latest_snapshot("a").unwrap().unwrap().state,
+        restored
+            .latest_snapshot("local", "a")
+            .unwrap()
+            .unwrap()
+            .state,
         "state-6"
     );
 }
@@ -328,7 +348,11 @@ fn crash_child() {
     store.create_project("a", 1).unwrap();
     for i in 0..u64::MAX {
         let got = store
-            .append("a", op(&format!("k{i}"), "u", &format!("payload {i}")))
+            .append(
+                "local",
+                "a",
+                op(&format!("k{i}"), "u", &format!("payload {i}")),
+            )
             .unwrap();
         println!("ack {}", got.seq);
     }
@@ -359,12 +383,12 @@ fn a_process_killed_mid_write_loses_no_acknowledged_op() {
     assert!(last_acked >= 300, "the child never got going");
 
     let store = open_at(dir.path());
-    let latest = store.latest_seq("a").unwrap();
+    let latest = store.latest_seq("local", "a").unwrap();
     assert!(
         latest >= last_acked,
         "acknowledged {last_acked}, found {latest}"
     );
-    let ops = store.ops_after("a", 0, 1_000_000).unwrap();
+    let ops = store.ops_after("local", "a", 0, 1_000_000).unwrap();
     assert_eq!(ops.len() as u64, latest);
     for (i, o) in ops.iter().enumerate() {
         assert_eq!(o.seq, i as u64 + 1);
@@ -377,7 +401,7 @@ fn a_job_that_fails_halfway_leaves_no_trace_and_does_not_burn_a_number() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_at(dir.path());
     store.create_project("a", 1).unwrap();
-    store.append("a", op("k1", "u", "one")).unwrap();
+    store.append("local", "a", op("k1", "u", "one")).unwrap();
 
     // Make the second op fail after its row is already inserted: the update of the counter is refused.
     let raw = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
@@ -386,17 +410,19 @@ fn a_job_that_fails_halfway_leaves_no_trace_and_does_not_burn_a_number() {
          BEGIN SELECT RAISE(ABORT, 'boom'); END;",
     )
     .unwrap();
-    let err = store.append("a", op("k2", "u", "two")).unwrap_err();
+    let err = store
+        .append("local", "a", op("k2", "u", "two"))
+        .unwrap_err();
     assert!(
         matches!(&err, StoreError::Io(m) if m.contains("boom")),
         "{err:?}"
     );
     raw.execute_batch("DROP TRIGGER boom;").unwrap();
 
-    let again = store.append("a", op("k3", "u", "three")).unwrap();
+    let again = store.append("local", "a", op("k3", "u", "three")).unwrap();
     assert_eq!(again.seq, 2, "the failed op must not have taken number 2");
     let keys: Vec<String> = store
-        .ops_after("a", 0, 10)
+        .ops_after("local", "a", 0, 10)
         .unwrap()
         .into_iter()
         .map(|o| o.key)
@@ -415,7 +441,7 @@ fn a_status_probe_does_not_clear_the_read_only_flag() {
     store.create_project("a", 1).unwrap();
     let big = "x".repeat(50_000);
     for i in 0..1000 {
-        if store.append("a", op(&format!("k{i}"), "u", &big)) == Err(StoreError::Full) {
+        if store.append("local", "a", op(&format!("k{i}"), "u", &big)) == Err(StoreError::Full) {
             break;
         }
     }

@@ -166,6 +166,107 @@ async fn a_project_is_created_listed_opened_and_owned() {
 }
 
 #[tokio::test]
+async fn the_same_id_in_two_owners_is_two_projects_and_never_a_probe() {
+    let fx = signed_in_fixture();
+    let a = session_cookie(&fx, "user-1");
+    let b = session_cookie(&fx, "user-2");
+    let app = app(&fx);
+
+    // both create the SAME id: both succeed — an id is scoped to its owner
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/projects",
+        Some(&a),
+        Some(r#"{ "id": "shared-name" }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED);
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/projects",
+        Some(&b),
+        Some(r#"{ "id": "shared-name" }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED);
+
+    // each sees only their own
+    let (_, body) = json_request(&app, "GET", "/projects", Some(&a), None).await;
+    assert_eq!(body["projects"][0]["id"], "shared-name");
+    assert_eq!(body["projects"].as_array().unwrap().len(), 1);
+    // b deleting "shared-name" removes b's copy, a's stays
+    let (status, _) = json_request(&app, "DELETE", "/projects/shared-name", Some(&b), None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let (_, body) = json_request(&app, "GET", "/projects", Some(&a), None).await;
+    assert_eq!(body["projects"].as_array().unwrap().len(), 1);
+    let (_, body) = json_request(&app, "GET", "/projects", Some(&b), None).await;
+    assert_eq!(body["projects"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn open_pages_the_ops_instead_of_one_giant_answer() {
+    let fx = signed_in_fixture();
+    let cookie = session_cookie(&fx, "user-1");
+    let app = app(&fx);
+
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/projects",
+        Some(&cookie),
+        Some(r#"{ "id": "paged" }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED);
+    for i in 0..10 {
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            "/projects/paged/ops",
+            Some(&cookie),
+            Some(format!(r#"{{ "key": "k{i}", "payload": "{i}" }}"#)),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+    }
+
+    // a small page comes back with hasMore
+    let (status, body) =
+        json_request(&app, "GET", "/projects/paged?limit=3", Some(&cookie), None).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body["ops"].as_array().unwrap().len(), 3);
+    assert_eq!(body["hasMore"], true);
+    let first = body["ops"][0]["seq"].as_u64().unwrap();
+
+    // the next page continues after it
+    let (status, body) = json_request(
+        &app,
+        "GET",
+        "/projects/paged?limit=3&after=3",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let ops = body["ops"].as_array().unwrap();
+    assert_eq!(ops[0]["seq"], first + 3);
+
+    // an absurd limit is capped, not trusted
+    let (status, body) = json_request(
+        &app,
+        "GET",
+        "/projects/paged?limit=99999999",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body["opsLimit"], 500, "the cap applies");
+}
+
+#[tokio::test]
 async fn an_invalid_id_is_refused() {
     let fx = signed_in_fixture();
     let cookie = session_cookie(&fx, "user-1");

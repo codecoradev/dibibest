@@ -23,6 +23,7 @@ fn store_with_log(dir: &Path) -> Arc<SqliteStore> {
     for i in 1..=5 {
         store
             .append(
+                "local",
                 "p",
                 OpInput {
                     key: format!("k{i}"),
@@ -33,7 +34,9 @@ fn store_with_log(dir: &Path) -> Arc<SqliteStore> {
             )
             .unwrap();
     }
-    store.save_snapshot("p", 3, "{\"upto\":3}", 1).unwrap();
+    store
+        .save_snapshot("local", "p", 3, "{\"upto\":3}", 1)
+        .unwrap();
     store
 }
 
@@ -121,14 +124,14 @@ fn a_backup_restores_to_the_same_log_and_snapshot() {
     // "restore": open the copy as a database of its own and compare it with the live one
     let restored = SqliteStore::open(&path).unwrap();
     assert_eq!(
-        restored.ops_after("p", 0, 100).unwrap(),
-        store.ops_after("p", 0, 100).unwrap(),
+        restored.ops_after("local", "p", 0, 100).unwrap(),
+        store.ops_after("local", "p", 0, 100).unwrap(),
         "the log of the copy matches the live log"
     );
-    assert_eq!(restored.latest_seq("p").unwrap(), 5);
+    assert_eq!(restored.latest_seq("local", "p").unwrap(), 5);
     assert_eq!(
-        restored.latest_snapshot("p").unwrap(),
-        store.latest_snapshot("p").unwrap()
+        restored.latest_snapshot("local", "p").unwrap(),
+        store.latest_snapshot("local", "p").unwrap()
     );
 }
 
@@ -142,6 +145,7 @@ fn a_backup_taken_while_the_writer_is_busy_is_still_whole() {
         std::thread::spawn(move || {
             for i in 6..200 {
                 let _ = store.append(
+                    "local",
                     "p",
                     OpInput {
                         key: format!("k{i}"),
@@ -156,7 +160,7 @@ fn a_backup_taken_while_the_writer_is_busy_is_still_whole() {
     let path = run_once(&store, out.path(), now(), 7).unwrap();
     writer.join().unwrap();
     let restored = SqliteStore::open(&path).unwrap();
-    let ops = restored.ops_after("p", 0, 1000).unwrap();
+    let ops = restored.ops_after("local", "p", 0, 1000).unwrap();
     let seqs: Vec<u64> = ops.iter().map(|o| o.seq).collect();
     assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>(), "no gap");
     assert!(ops.len() >= 5);
