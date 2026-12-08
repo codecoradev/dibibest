@@ -32,11 +32,20 @@ apps/web/wrangler.toml
 scratch
 Cargo.lock.bak
 
-# Documentation and deploy files do not go into the image
-docs
+# Documentation and deploy files do not go into the image (the format docs
+# dibibest-mcp embeds are re-included at the end of this file, after `*.md`)
+docs/*
 schemas
 *.md
 Dockerfile*
 .dockerignore
 docker-compose*.yml
 .DS_Store
+
+# After every ignore above: the three format docs the stdio MCP binary embeds
+# at compile time with `include_str!` must reach the build context, or the
+# image build fails (`*.md` and `docs/*` earlier in this file would otherwise
+# win — later patterns override earlier ones).
+!docs/dbml-gaps.md
+!docs/sql-dialects.md
+!docs/erdjson-schema.md
