@@ -21,6 +21,7 @@ use axum::{Json, Router};
 use dibibest_store::{OpInput, Store, StoreError};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -153,11 +154,17 @@ async fn create(
             json!({ "error": "id must be 1-128 printable characters without `/`" }),
         );
     }
-    match state
-        .store
-        .create_project_for(id, body.schema_version, &user)
-    {
-        Ok(()) => json_response(StatusCode::CREATED, json!({ "id": id })),
+    let store = Arc::clone(&state.store) as Arc<dyn Store>;
+    let id_owned = id.to_string();
+    let created = tokio::task::spawn_blocking(move || {
+        store
+            .create_project_for(&id_owned, body.schema_version, &user)
+            .map(|_| id_owned)
+    })
+    .await
+    .unwrap_or_else(|_| Err(StoreError::Io("the store worker stopped".into())));
+    match created {
+        Ok(id) => json_response(StatusCode::CREATED, json!({ "id": id })),
         // only the caller's own id can conflict; another owner's id is invisible to them
         Err(e) => store_error(e),
     }
@@ -177,28 +184,31 @@ async fn open(
             json!({ "error": "sign in to use projects" }),
         );
     };
-    if !state.store.owner_is(&user, &id) {
-        // a foreign project is 404, never a leak
-        return json_response(
-            StatusCode::NOT_FOUND,
-            json!({ "error": "project not found" }),
-        );
-    }
-    let snapshot = match state.store.latest_snapshot(&user, &id) {
-        Ok(s) => s,
-        Err(e) => return store_error(e),
-    };
-    let after = page
-        .after
-        .or_else(|| snapshot.as_ref().map(|s| s.seq))
-        .unwrap_or(0);
-    let limit = page.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT);
-    let ops = match state.store.ops_after(&user, &id, after, limit) {
-        Ok(o) => o,
-        Err(e) => return store_error(e),
-    };
-    let latest_seq = match state.store.latest_seq(&user, &id) {
-        Ok(s) => s,
+    // store calls block on the writer thread: keep them off the async workers (one blocking job
+    // for the whole read, so a page is one hop to the writer)
+    let store = Arc::clone(&state.store) as Arc<dyn Store>;
+    let id2 = id.clone();
+    let user2 = user.clone();
+    let opened = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        let (user, id) = (user2, id2);
+        if !store.owner_is(&user, &id) {
+            // a foreign project is 404, never a leak
+            return Err(StoreError::NotFound);
+        }
+        let snapshot = store.latest_snapshot(&user, &id)?;
+        let after = page
+            .after
+            .or_else(|| snapshot.as_ref().map(|s| s.seq))
+            .unwrap_or(0);
+        let limit = page.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT);
+        let ops = store.ops_after(&user, &id, after, limit)?;
+        let latest_seq = store.latest_seq(&user, &id)?;
+        Ok((snapshot, after, limit, ops, latest_seq))
+    })
+    .await
+    .unwrap_or_else(|_| Err(StoreError::Io("the store worker stopped".into())));
+    let (snapshot, after, limit, ops, latest_seq) = match opened {
+        Ok(v) => v,
         Err(e) => return store_error(e),
     };
     json_response(
@@ -246,20 +256,26 @@ async fn append_op(
             json!({ "error": "sign in to use projects" }),
         );
     };
-    if !state.store.owner_is(&user, &id) {
-        // a foreign project is 404, never a leak
-        return json_response(
-            StatusCode::NOT_FOUND,
-            json!({ "error": "project not found" }),
-        );
-    }
+    let store = Arc::clone(&state.store) as Arc<dyn Store>;
+    let id2 = id.clone();
+    let user2 = user.clone();
     let input = OpInput {
         key: body.key,
         actor: user.clone(),
         payload: body.payload,
         schema_version: body.schema_version,
     };
-    match state.store.append(&user, &id, input) {
+    let appended = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        let (user, id) = (user2, id2);
+        if !store.owner_is(&user, &id) {
+            // a foreign project is 404, never a leak
+            return Err(StoreError::NotFound);
+        }
+        store.append(&user, &id, input)
+    })
+    .await
+    .unwrap_or_else(|_| Err(StoreError::Io("the store worker stopped".into())));
+    match appended {
         Ok(a) => json_response(
             StatusCode::OK,
             json!({ "seq": a.seq, "duplicate": a.duplicate }),
