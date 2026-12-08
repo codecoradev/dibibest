@@ -14,7 +14,9 @@ use super::tools;
 use axum::http::HeaderMap;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
+use dibibest_store::Store;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// Versions negotiated by `initialize`, newest first.
 pub const LEGACY_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -51,7 +53,12 @@ fn supported_versions() -> Vec<&'static str> {
 }
 
 /// A legacy request. The answer is always a JSON-RPC message sent with status 200.
-pub async fn legacy(rpc: &Value, method: &str) -> Value {
+pub async fn legacy(
+    store: Arc<dyn Store + 'static>,
+    identity: &str,
+    rpc: &Value,
+    method: &str,
+) -> Value {
     let id = rpc.get("id").cloned().unwrap_or(Value::Null);
     let params = rpc
         .get("params")
@@ -75,7 +82,7 @@ pub async fn legacy(rpc: &Value, method: &str) -> Value {
         }
         "ping" => result(&id, json!({})),
         "tools/list" => result(&id, json!({ "tools": tools::definitions() })),
-        "tools/call" => result(&id, call_tool(&params).await),
+        "tools/call" => result(&id, call_tool(Arc::clone(&store), identity, &params).await),
         "resources/list" => result(&id, catalog::resources_list()),
         "resources/read" => {
             match catalog::resources_read(params.get("uri").and_then(Value::as_str)) {
@@ -92,21 +99,28 @@ pub async fn legacy(rpc: &Value, method: &str) -> Value {
     }
 }
 
-async fn call_tool(params: &Value) -> Value {
+async fn call_tool(store: Arc<dyn Store + 'static>, identity: &str, params: &Value) -> Value {
     let name = params.get("name").cloned();
     let args = params
         .get("arguments")
         .filter(|a| a.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let identity = identity.to_string();
     // CPU work: off the async threads, and a panic in it becomes a tool error instead of a dropped connection
-    tokio::task::spawn_blocking(move || tools::call(name.as_ref(), &args))
+    tokio::task::spawn_blocking(move || tools::call(store.as_ref(), &identity, name.as_ref(), &args))
         .await
         .unwrap_or_else(|_| json!({ "content": [{ "type": "text", "text": "error: the tool failed" }], "isError": true }))
 }
 
 /// What a modern request answers: the status and the JSON-RPC message.
-pub async fn modern(headers: &HeaderMap, rpc: &Value, method: &str) -> (u16, Value) {
+pub async fn modern(
+    store: Arc<dyn Store + 'static>,
+    identity: &str,
+    headers: &HeaderMap,
+    rpc: &Value,
+    method: &str,
+) -> (u16, Value) {
     let id = rpc.get("id").cloned().unwrap_or(Value::Null);
     let fail = |status: u16, code: i64, message: &str, data: Option<Value>| {
         let mut e = json!({ "code": code, "message": message });
@@ -144,7 +158,7 @@ pub async fn modern(headers: &HeaderMap, rpc: &Value, method: &str) -> (u16, Val
         "tools/list" => {
             json!({ "tools": tools::definitions(), "ttlMs": TOOLS_TTL_MS, "cacheScope": "private" })
         }
-        "tools/call" => call_tool(&params).await,
+        "tools/call" => call_tool(Arc::clone(&store), identity, &params).await,
         // ping and the initialize handshake are gone in the modern revision
         other => return fail(404, -32601, &format!("method not found: {other}"), None),
     };
