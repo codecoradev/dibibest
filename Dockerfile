@@ -1,9 +1,12 @@
 # syntax=docker/dockerfile:1
 #
-# dibibest server image: ONE container holding the Rust server and the built web app.
+# dibibest server image: ONE container holding the Rust server, the built web app, the stdio MCP
+# binary and the CLI — one tag carries every tool:
 #
-#   docker build -t dibibest .
-#   docker run --rm -p 8080:8080 -v dibibest-data:/data --stop-timeout 30 dibibest
+#   docker run --rm -p 8080:8080 -v dibibest-data:/data --stop-timeout 30 dibibest     # the server (default)
+#   echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | \
+#     docker run -i --rm --entrypoint /usr/local/bin/dibibest-mcp dibibest             # the stdio MCP binary
+#   docker run --rm --entrypoint /usr/local/bin/dibibest-cli dibibest formats          # the CLI
 #
 # Stages:
 #   web      builds the WASM core, then the static web app (apps/web -> build/)
@@ -71,7 +74,7 @@ RUN cd apps/web && bun run build \
  && test -f build/index.html
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Stage 2: the server
+# Stage 2: the server, the stdio MCP binary and the CLI (one image, three tools)
 # ---------------------------------------------------------------------------------------------------------------------
 FROM ${RUST_IMAGE} AS server
 
@@ -99,17 +102,23 @@ RUN for d in crates/*/; do \
 # The real sources. COPY keeps the files' own modification times, which can be older than the stubs above, so they
 # are touched: cargo decides what to rebuild by modification time.
 COPY crates crates
+# The format docs the stdio MCP binary embeds at compile time (`include_str!`
+# resolves `crates/dibibest-mcp/src/../../../docs/…` to /src/docs/…): the
+# context carries them (see .dockerignore), and this copies them into /src.
+COPY docs/dbml-gaps.md docs/sql-dialects.md docs/erdjson-schema.md docs/
 RUN find crates -name '*.rs' -exec touch {} + \
- && cargo build --release --locked -p dibibest-server \
- && cp target/release/dibibest-server /dibibest-server
+ && cargo build --release --locked -p dibibest-server -p dibibest-mcp -p dibibest-cli \
+ && cp target/release/dibibest-server /dibibest-server \
+ && cp target/release/dibibest-mcp /dibibest-mcp \
+ && cp target/release/dibibest /dibibest-cli
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Stage 3: the image that runs
 # ---------------------------------------------------------------------------------------------------------------------
 FROM ${RUNTIME_IMAGE} AS runtime
 
-LABEL org.opencontainers.image.title="dibibest-server" \
-      org.opencontainers.image.description="dibibest server: web app, API and live editing behind one origin" \
+LABEL org.opencontainers.image.title="dibibest" \
+      org.opencontainers.image.description="dibibest all-in-one: server (default entrypoint), stdio MCP binary and CLI behind one tag" \
       org.opencontainers.image.source="https://github.com/codecoradev/dibibest" \
       org.opencontainers.image.licenses="MIT"
 
@@ -121,6 +130,11 @@ RUN addgroup -S -g 10001 dibibest \
  && chown dibibest:dibibest /data
 
 COPY --from=server /dibibest-server /usr/local/bin/dibibest-server
+# The stdio MCP binary and the CLI ride along: same tag, every tool. A client
+# runs the MCP binary with `docker run -i --entrypoint /usr/local/bin/dibibest-mcp`
+# (or compose `entrypoint:`); the server stays the default entrypoint.
+COPY --from=server /dibibest-mcp /usr/local/bin/dibibest-mcp
+COPY --from=server /dibibest-cli /usr/local/bin/dibibest-cli
 COPY --from=web /src/apps/web/build /app/web
 
 # Defaults for the container. Everything else (DIBIBEST_PUBLIC_URL, DIBIBEST_OIDC_*, DIBIBEST_SESSION_SECRET,

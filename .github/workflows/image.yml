@@ -20,12 +20,17 @@ name: Image
 # The Docker actions are pinned to a commit (the tag is in the comment): the publish job holds `packages: write`.
 # Dependabot's github-actions updates move the pins.
 #
-# Tags pushed: `develop` (moves with every push) and `sha-<seven characters>` (never moves). There is no `latest`:
-# a deploy names a tag, so a rollback is a tag. Release tags are made by hand and are not handled here.
+# Tags pushed: on `develop`, `develop` (moves with every push) and `sha-<seven characters>` (never
+# moves); on `main`, the workspace version from Cargo.toml (e.g. `0.2.0-beta.1`), its `v` form and
+# `main` — so a release promotion is what publishes a version tag. There is no `latest`: a deploy
+# names a tag, so a rollback is a tag.
+#
+# The image is all-in-one: the server is the entrypoint and the stdio MCP binary and the CLI ride
+# along in the same image (see the Dockerfile header for the entrypoint overrides).
 
 on:
   push:
-    branches: [develop]
+    branches: [develop, main]
     paths:
       - 'Dockerfile'
       - '.dockerignore'
@@ -71,9 +76,9 @@ jobs:
   publish:
     name: Push to GHCR
     needs: build
-    # The gate. A skipped job is not a failure. Only develop is ever pushed, also when the run was started by hand
-    # from another branch.
-    if: ${{ vars.GHCR_PUSH == 'true' && github.ref == 'refs/heads/develop' }}
+    # The gate. A skipped job is not a failure. `develop` and `main` are pushed, also when the run
+    # was started by hand from another branch (then nothing is pushed: the ref check below fails).
+    if: ${{ vars.GHCR_PUSH == 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -100,12 +105,31 @@ jobs:
           tags: |
             type=raw,value=develop
             type=sha,format=short
+      # The tags actually pushed: on develop the moving branch tag + the sha pin; on main the
+      # workspace version (with and without the v prefix) + the branch tag. The version is read
+      # from Cargo.toml so the image tag and the crate version can never drift apart.
+      - name: Compute the tags to push
+        run: |
+          repo="ghcr.io/${{ github.repository }}"
+          {
+            echo "TAGS<<EOF"
+            if [ "${{ github.ref_name }}" = "main" ]; then
+              v="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
+              echo "$repo:$v"
+              echo "$repo:v$v"
+              echo "$repo:main"
+            else
+              echo "$repo:develop"
+              echo "$repo:sha-${GITHUB_SHA::7}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_ENV"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ env.PLATFORMS }}
           push: true
           provenance: false
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ env.TAGS }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
