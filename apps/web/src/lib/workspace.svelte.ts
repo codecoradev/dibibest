@@ -150,7 +150,7 @@ class Workspace {
 				const p = await getProject(s.id);
 				if (!p) continue;
 				await cloudCreate(p.id, p.name, 1).catch(() => {});
-				await cloudSave(p.id, `migrate-${s.updatedAt}`, packState(p), { state: packState(p) }).catch(() => {});
+				await cloudSave(p.id, `migrate-${s.updatedAt}`, packState(p), { state: packState(p) }).catch(() => {}); // duplicate retries stay green
 			}
 		} finally {
 			this.migrating = false;
@@ -182,7 +182,13 @@ class Workspace {
 		const rev = this.#rev;
 		this.saveState = 'saving';
 		try {
-			await saveProject(snap);
+			if (this.storage === 'cloud' && this.cloudAvailable) {
+				// one op with the whole editable state, idempotent by the save's timestamp;
+				// the server snapshots it at the appended seq in the same call
+				await cloudSave(snap.id, `save-${snap.updatedAt}`, packState(snap), { state: packState(snap) });
+			} else {
+				await saveProject(snap);
+			}
 		} catch {
 			if (snap.id === this.projectId) this.saveState = 'error';
 			return;

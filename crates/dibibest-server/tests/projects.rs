@@ -171,6 +171,18 @@ async fn a_project_is_created_listed_opened_and_owned() {
     let (_, body) = json_request(&app, "GET", "/projects", Some(&cookie), None).await;
     assert_eq!(body["projects"][0]["title"], "Renamed");
 
+    // an idempotent retry with snapshotState does not error on the snapshot (Cora fix)
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/projects/my-schema/ops",
+        Some(&cookie),
+        Some(r#"{ "key": "k1", "payload": "{}", "snapshotState": "{}" }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["duplicate"], true);
+
     // the owner deletes it, and the id is free again
     let (status, _) =
         json_request(&app, "DELETE", "/projects/my-schema", Some(&cookie), None).await;

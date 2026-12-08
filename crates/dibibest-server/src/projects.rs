@@ -280,8 +280,9 @@ async fn append_op(
         }
         let a = store.append(&user, &id, input)?;
         // snapshot at the appended op's seq when only the state is given (the web's
-        // save-and-snapshot in one call); an explicit `snapshotSeq` wins
-        if let Some(state) = snap_state {
+        // save-and-snapshot in one call); an explicit `snapshotSeq` wins. A duplicate
+        // op gets no snapshot: one already exists at that seq, and a retry must succeed.
+        if let Some(state) = snap_state.filter(|_| !a.duplicate) {
             let seq = snap_seq.unwrap_or(a.seq);
             store.save_snapshot(&user, &id, seq, &state, body.schema_version)?;
         }
