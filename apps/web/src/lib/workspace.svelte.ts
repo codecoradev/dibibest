@@ -87,6 +87,10 @@ class Workspace {
 	/** Bumped on every change; a save only reports "saved" for the latest. */
 	#rev = 0;
 	#seq = 0;
+	/** Monotonic cloud-save counter: the idempotency key must differ per payload even in the same ms. */
+	#cloudSeq = 0;
+	/** Cloud saves since the last snapshot: snapshots are periodic, not per keystroke-save. */
+	#cloudSinceSnapshot = 0;
 
 	/** Open the last project, or the newest, or create the sample project. */
 	async boot() {
@@ -183,12 +187,19 @@ class Workspace {
 		this.saveState = 'saving';
 		try {
 			if (this.storage === 'cloud' && this.cloudAvailable) {
-				// create on first save, then append: one op with the whole editable state,
-				// idempotent by the save's timestamp; the server snapshots it at the appended seq
+				// create on first save, then append: one op with the whole editable state and a
+				// monotonic idempotency key (two saves in one ms must never share a key);
+				// a snapshot every 10th save keeps loads fast without growing the store per save
 				if (!this.projects.some((p) => p.id === snap.id) && this.projectId === snap.id) {
 					await cloudCreate(snap.id, snap.name).catch(() => {});
 				}
-				await cloudSave(snap.id, `save-${snap.updatedAt}`, packState(snap), { state: packState(snap) });
+				this.#cloudSeq++;
+				this.#cloudSinceSnapshot++;
+				const withSnapshot = this.#cloudSinceSnapshot >= 10;
+				if (withSnapshot) this.#cloudSinceSnapshot = 0;
+				await cloudSave(snap.id, `save-${this.#cloudSeq}`, packState(snap), {
+					state: withSnapshot ? packState(snap) : undefined
+				});
 			} else {
 				await saveProject(snap);
 			}
