@@ -344,7 +344,7 @@ describe('auth', () => {
 		expect(d._meta['io.modelcontextprotocol/serverInfo'].name).toBe('dibibest');
 
 		const list = ((await (await modern('tools/list')).json()) as any).result;
-		expect(list.tools.map((t: { name: string }) => t.name)).toEqual(['convert_schema', 'render_diagram', 'detect_format', 'list_formats']);
+		expect(list.tools.map((t: { name: string }) => t.name)).toEqual(['convert_schema', 'render_diagram', 'detect_format', 'list_formats', 'list_projects', 'open_project', 'save_project', 'delete_project']);
 		expect(list.ttlMs).toBeGreaterThan(0);
 		expect(list.cacheScope).toBe('private');
 		expect(list.resultType).toBe('complete');
@@ -391,7 +391,7 @@ describe('auth', () => {
 		);
 		expect(((await init.json()) as any).result.protocolVersion).toBe('2025-06-18');
 		const legacyList = await handleMcp(post({ jsonrpc: '2.0', id: 3, method: 'tools/list' }, { authorization: bearer, 'mcp-protocol-version': '2025-06-18' }), ENV, core, fetcher);
-		expect(((await legacyList.json()) as any).result.tools).toHaveLength(4);
+		expect(((await legacyList.json()) as any).result.tools).toHaveLength(8);
 	});
 
 	test('unknown method → JSON-RPC -32601', async () => {
@@ -412,7 +412,7 @@ describe('protocol', () => {
 
 	test('tools/list matches the stdio server', async () => {
 		const { body } = await rpc('tools/list', {});
-		expect(body.result.tools.map((t: { name: string }) => t.name)).toEqual(['convert_schema', 'render_diagram', 'detect_format', 'list_formats']);
+		expect(body.result.tools.map((t: { name: string }) => t.name)).toEqual(['convert_schema', 'render_diagram', 'detect_format', 'list_formats', 'list_projects', 'open_project', 'save_project', 'delete_project']);
 	});
 
 	test('list_formats comes from the core registry', async () => {

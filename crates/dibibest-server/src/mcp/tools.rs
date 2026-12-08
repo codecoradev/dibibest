@@ -4,6 +4,7 @@
 use dibibest_core::diagram::{render_source, RenderOptions, Theme};
 use dibibest_core::registry::Fidelity;
 use dibibest_core::{default_registry, detect_format, FormatId};
+use dibibest_store::{OpInput, Store, StoreError};
 use serde_json::{json, Value};
 
 const FORMATS: [&str; 6] = [
@@ -91,6 +92,67 @@ pub fn definitions() -> Value {
             "description": "List format ids the server can convert between, including SQL dialects (sql = PostgreSQL, sql:mysql, sql:sqlite).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": annotations()
+        },
+        {
+            "name": "list_projects",
+            "title": "List your projects on this server",
+            "description": "List the caller's own projects stored on this server (id, op-log length, schema version, creation time). Writes elsewhere stay invisible.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "outputSchema": {
+                "type": "object",
+                "properties": { "projects": { "type": "array", "items": { "type": "object" } } },
+                "required": ["projects"]
+            },
+            "annotations": annotations()
+        },
+        {
+            "name": "open_project",
+            "title": "Open one of your projects",
+            "description": "Open a project by id: its latest snapshot (the resolved schema state as JSON) and the ops after it. Page with `after`/`limit` when the log is long.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The project id, as `list_projects` returned it" },
+                    "after": { "type": "number", "description": "Ops with a sequence number above this (default: the snapshot's seq)" },
+                    "limit": { "type": "number", "description": "At most this many ops (default 200, cap 500)" }
+                },
+                "required": ["id"]
+            },
+            "annotations": annotations()
+        },
+        {
+            "name": "save_project",
+            "title": "Save a project (create or append an edit)",
+            "description": "Create a project owned by you, or append one edit op to it. `payload` is the op itself, opaque to the store but by convention a JSON document action (e.g. {\"replaceState\": <ERD-JSON>}). Pass `snapshotState` with `snapshotSeq` to also keep a snapshot for fast loads.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The project id (created on first save)" },
+                    "key": { "type": "string", "description": "Idempotency key, unique per project: the same key with the same payload is not written twice" },
+                    "payload": { "type": "string", "description": "The op, as JSON text" },
+                    "schemaVersion": { "type": "number", "description": "The payload shape's version (default 1)" },
+                    "snapshotSeq": { "type": "number", "description": "Keep a snapshot at this op number" },
+                    "snapshotState": { "type": "string", "description": "The resolved state at `snapshotSeq` (required when `snapshotSeq` is given)" }
+                },
+                "required": ["id", "key", "payload"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": { "seq": { "type": "number" }, "duplicate": { "type": "boolean" }, "created": { "type": "boolean" } },
+                "required": ["seq", "duplicate", "created"]
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "delete_project",
+            "title": "Delete one of your projects",
+            "description": "Delete your own project with its whole log. This cannot be undone.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string", "description": "The project id" } },
+                "required": ["id"]
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false }
         }
     ])
 }
@@ -184,7 +246,7 @@ fn svg_image_content(svg: &str) -> Value {
 }
 
 /// What a tool call answers. It does CPU work, so the caller runs it off the async threads.
-pub fn call(name: Option<&Value>, args: &Value) -> Value {
+pub fn call(store: &dyn Store, identity: &str, name: Option<&Value>, args: &Value) -> Value {
     match name.and_then(Value::as_str) {
         Some("list_formats") => json!({
             "content": [{ "type": "text", "text": default_registry().ids().join("\n") }],
@@ -193,6 +255,13 @@ pub fn call(name: Option<&Value>, args: &Value) -> Value {
         Some("render_diagram") => render_diagram(args),
         Some("convert_schema") => convert_schema(args),
         Some("detect_format") => detect_format_tool(args),
+        Some("list_projects") => {
+            let _ = (store, identity);
+            list_projects(store, identity)
+        }
+        Some("open_project") => open_project(store, identity, args),
+        Some("save_project") => save_project(store, identity, args),
+        Some("delete_project") => delete_project_tool(store, identity, args),
         Some(other) => tool_error(format!("unknown tool: {other}")),
         None => tool_error(format!(
             "unknown tool: {}",
@@ -334,6 +403,154 @@ fn detect_format_tool(args: &Value) -> Value {
             })
         }
         None => tool_error("error[undetectable]: could not detect the source format from the input; pass an explicit `from` (one of: dbml, sql, sql:mysql, sql:sqlite, prisma, erdjson) or `to` with `list_formats`"),
+    }
+}
+
+/// The project tools: storage on this server, owned by the caller's identity. Every path answers
+/// 404-shaped tool errors for a foreign or unknown project — existence is never disclosed across
+/// owners, and there is no admin view.
+fn list_projects(store: &dyn Store, identity: &str) -> Value {
+    match store.projects_of(identity) {
+        Ok(rows) => json!({
+            "content": [{ "type": "text", "text": if rows.is_empty() {
+                "no projects yet; create one with save_project".to_string()
+            } else {
+                rows.iter().map(|p| format!("{}  ({} ops, schema v{})", p.id, p.seq, p.schema_version)).collect::<Vec<_>>().join("\n")
+            } }],
+            "structuredContent": { "projects": rows.iter().map(|p| json!({
+                "id": p.id, "seq": p.seq, "schemaVersion": p.schema_version, "createdAt": p.created_at_ms,
+            })).collect::<Vec<_>>() },
+            "isError": false
+        }),
+        Err(e) => tool_error(format!("error[store-unavailable]: {e}")),
+    }
+}
+
+fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
+    let Some(id) = args.get("id").and_then(Value::as_str) else {
+        return tool_error("error[invalid-argument]: `id` must be a string");
+    };
+    if !store.owner_is(identity, id) {
+        return tool_error("error[not-found]: no project with this id is yours");
+    }
+    let after_default = match store.latest_snapshot(identity, id) {
+        Ok(s) => s.as_ref().map(|s| s.seq),
+        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+    };
+    let after = args
+        .get("after")
+        .and_then(Value::as_u64)
+        .or(after_default)
+        .unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|l| l.min(500) as usize)
+        .unwrap_or(200);
+    let ops = match store.ops_after(identity, id, after, limit) {
+        Ok(o) => o,
+        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+    };
+    let snapshot = match store.latest_snapshot(identity, id) {
+        Ok(s) => s,
+        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+    };
+    let seq = match store.latest_seq(identity, id) {
+        Ok(s) => s,
+        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+    };
+    let mut text = format!("project {id}: {seq} ops");
+    if let Some(s) = &snapshot {
+        text.push_str(&format!(
+            ", snapshot at {} ({} bytes)",
+            s.seq,
+            s.state.len()
+        ));
+    }
+    text.push_str(&format!("; {} ops after seq {after}", ops.len()));
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": {
+            "id": id,
+            "seq": seq,
+            "snapshot": snapshot.map(|s| json!({ "seq": s.seq, "state": s.state, "schemaVersion": s.schema_version })),
+            "ops": ops.iter().map(|o| json!({ "seq": o.seq, "key": o.key, "actor": o.actor, "payload": o.payload, "schemaVersion": o.schema_version })).collect::<Vec<_>>(),
+        },
+        "isError": false
+    })
+}
+
+fn save_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
+    let bad = || {
+        tool_error(
+            "error[invalid-argument]: `id`, `key` and `payload` must be strings; `schemaVersion`, `snapshotSeq` numbers; `snapshotState` a string",
+        )
+    };
+    let (Some(id), Some(key), Some(payload)) = (
+        args.get("id").and_then(Value::as_str),
+        args.get("key").and_then(Value::as_str),
+        args.get("payload").and_then(Value::as_str),
+    ) else {
+        return bad();
+    };
+    if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_graphic() && c != '/') {
+        return tool_error(
+            "error[invalid-argument]: `id` must be 1-128 printable characters without `/`",
+        );
+    }
+    let schema_version = args
+        .get("schemaVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as u32;
+    let existed = store.owner_is(identity, id);
+    if !existed {
+        if let Err(e) = store.create_project_for(id, schema_version, identity) {
+            return tool_error(format!("error[store-refused]: {e}"));
+        }
+    }
+    let input = OpInput {
+        key: key.to_string(),
+        actor: identity.to_string(),
+        payload: payload.to_string(),
+        schema_version,
+    };
+    let appended = match store.append(identity, id, input) {
+        Ok(a) => a,
+        Err(e) => return tool_error(format!("error[store-refused]: {e}")),
+    };
+    // optional snapshot in the same save
+    if let (Some(snap_seq), Some(snap_state)) = (
+        args.get("snapshotSeq").and_then(Value::as_u64),
+        args.get("snapshotState").and_then(Value::as_str),
+    ) {
+        if let Err(e) = store.save_snapshot(identity, id, snap_seq, snap_state, schema_version) {
+            return tool_error(format!("error[store-refused]: {e}"));
+        }
+    }
+    let verb = if existed { "appended" } else { "created" };
+    json!({
+        "content": [{ "type": "text", "text": format!("{verb} {id}: op {} ({} seq{}), project now at {} ops",
+            appended.seq, if appended.duplicate { "duplicate, kept its original" } else { "new" }, appended.seq, ""
+        ) }],
+        "structuredContent": { "seq": appended.seq, "duplicate": appended.duplicate, "created": !existed },
+        "isError": false
+    })
+}
+
+fn delete_project_tool(store: &dyn Store, identity: &str, args: &Value) -> Value {
+    let Some(id) = args.get("id").and_then(Value::as_str) else {
+        return tool_error("error[invalid-argument]: `id` must be a string");
+    };
+    match store.delete_project(identity, id) {
+        Ok(()) => json!({
+            "content": [{ "type": "text", "text": format!("deleted {id}") }],
+            "structuredContent": { "deleted": id },
+            "isError": false
+        }),
+        Err(StoreError::NotFound) => {
+            tool_error("error[not-found]: no project with this id is yours")
+        }
+        Err(e) => tool_error(format!("error[store-refused]: {e}")),
     }
 }
 

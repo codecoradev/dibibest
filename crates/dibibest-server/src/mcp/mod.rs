@@ -28,7 +28,9 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::Router;
+use dibibest_store::Store;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The largest request body. The server-wide limit is larger; this one is the MCP's own.
@@ -162,7 +164,7 @@ async fn mcp(State(state): State<AppState>, req: Request) -> Response {
         return with_cors(origin, res);
     }
     let mut call = Call::default();
-    let res = serve(&state.auth, &ctx, req, &mut call).await;
+    let res = serve(&state, &ctx, req, &mut call).await;
     call.log(res.status());
     with_cors(origin, res)
 }
@@ -244,7 +246,7 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 }
 
 /// POST /mcp (405 for the other methods: no server-initiated stream, no sessions).
-async fn serve(auth: &Auth, ctx: &Ctx<'_>, req: Request, call: &mut Call) -> Response {
+async fn serve(state: &AppState, ctx: &Ctx<'_>, req: Request, call: &mut Call) -> Response {
     call.ua = Some(clip(header_text(req.headers(), "user-agent"), 40));
     call.protocol_version = Some(clip(header_text(req.headers(), "mcp-protocol-version"), 40));
     if req.method() != Method::POST {
@@ -277,8 +279,8 @@ async fn serve(auth: &Auth, ctx: &Ctx<'_>, req: Request, call: &mut Call) -> Res
         jwks_uri: &jwks_uri,
         now: now(),
     };
-    match auth.verifier.verify(token, &opts).await {
-        Ok(_) => {}
+    let identity = match state.auth.verifier.verify(token, &opts).await {
+        Ok(claims) => claims.sub,
         Err(TokenError::Invalid(why)) => {
             // the reason is logged, never the token
             return call.refused(&format!("token refused: {why}"), unauthorized(ctx, true));
@@ -286,7 +288,7 @@ async fn serve(auth: &Auth, ctx: &Ctx<'_>, req: Request, call: &mut Call) -> Res
         Err(TokenError::Unavailable(_)) => {
             return call.refused("the signing keys cannot be fetched", unavailable());
         }
-    }
+    };
 
     let too_large = || {
         json_response(
@@ -336,14 +338,27 @@ async fn serve(auth: &Auth, ctx: &Ctx<'_>, req: Request, call: &mut Call) -> Res
     };
 
     if rpc::is_modern(&message, method) {
-        let (status, body) = rpc::modern(&headers, &message, method).await;
+        let (status, body) = rpc::modern(
+            Arc::clone(&state.store) as Arc<dyn Store + 'static>,
+            &identity,
+            &headers,
+            &message,
+            method,
+        )
+        .await;
         if status >= 400 {
             let why = body["error"]["message"].as_str().unwrap_or("refused");
             call.reason = Some(clip(why, 120));
         }
         return json_response(status, body, &[]);
     }
-    let reply = rpc::legacy(&message, method).await;
+    let reply = rpc::legacy(
+        Arc::clone(&state.store) as Arc<dyn Store + 'static>,
+        &identity,
+        &message,
+        method,
+    )
+    .await;
     json_response(200, reply, &[])
 }
 

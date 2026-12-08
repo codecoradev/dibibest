@@ -125,4 +125,7 @@ pub trait Store: Send + Sync {
     fn projects_of(&self, owner: &str) -> Result<Vec<ProjectSummary>>;
     /// True when `owner` may read and write `project`: it exists and is theirs.
     fn owner_is(&self, owner: &str, project: &str) -> bool;
+    /// Creates a project owned by `owner`. `AlreadyExists` when this owner holds the id already
+    /// (another owner's id is a different project).
+    fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()>;
 }

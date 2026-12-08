@@ -227,6 +227,54 @@ const TOOLS = [
 			'List format ids the server can convert between, including SQL dialects (sql = PostgreSQL, sql:mysql, sql:sqlite).',
 		inputSchema: { type: 'object', properties: {} },
 		annotations: { readOnlyHint: true, openWorldHint: false }
+	},
+	{
+		name: 'list_projects',
+		title: 'List your projects on this server',
+		description:
+			'List the caller\'s own projects stored on this server (id, op-log length, schema version, creation time). This hosted server keeps no project storage (stateless beta); use the self-hosted Rust server for project tools.',
+		inputSchema: { type: 'object', properties: {} },
+		annotations: { readOnlyHint: true, openWorldHint: false }
+	},
+	{
+		name: 'open_project',
+		title: 'Open one of your projects',
+		description:
+			'Open a project by id from this server\'s storage. This hosted server keeps no project storage (stateless beta); the tool answers a stable not-available error.',
+		inputSchema: {
+			type: 'object',
+			properties: { id: { type: 'string', description: 'The project id' } },
+			required: ['id']
+		},
+		annotations: { readOnlyHint: true, openWorldHint: false }
+	},
+	{
+		name: 'save_project',
+		title: 'Save a project',
+		description:
+			'Save a project to this server\'s storage. This hosted server keeps no project storage (stateless beta); the tool answers a stable not-available error.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				id: { type: 'string', description: 'The project id' },
+				key: { type: 'string', description: 'Idempotency key' },
+				payload: { type: 'string', description: 'The op, as JSON text' }
+			},
+			required: ['id', 'key', 'payload']
+		},
+		annotations: { readOnlyHint: false, openWorldHint: false }
+	},
+	{
+		name: 'delete_project',
+		title: 'Delete one of your projects',
+		description:
+			'Delete a project from this server\'s storage. This hosted server keeps no project storage (stateless beta); the tool answers a stable not-available error.',
+		inputSchema: {
+			type: 'object',
+			properties: { id: { type: 'string', description: 'The project id' } },
+			required: ['id']
+		},
+		annotations: { readOnlyHint: false, openWorldHint: false }
 	}
 ];
 
@@ -361,6 +409,16 @@ async function callTool(name: unknown, args: Record<string, unknown>, core: Core
 			structuredContent: { format: id, confidence },
 			isError: false
 		};
+	}
+	if (
+		name === 'list_projects' ||
+		name === 'open_project' ||
+		name === 'save_project' ||
+		name === 'delete_project'
+	) {
+		// this server is stateless by design (epic #52); project storage lives on the self-hosted
+		// Rust server, whose /mcp serves these tools against its own store
+		return toolError('error[store-unavailable]: project storage lives on the self-hosted server');
 	}
 	return toolError(`unknown tool: ${String(name)}`);
 }

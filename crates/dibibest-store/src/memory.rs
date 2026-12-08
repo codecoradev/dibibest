@@ -70,6 +70,27 @@ impl Store for MemoryStore {
         self.create_project_for(id, schema_version, "local")
     }
 
+    fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
+        let mut projects = self.projects.lock().unwrap();
+        let key = ProjectKey {
+            owner: owner.to_string(),
+            id: id.to_string(),
+        };
+        if projects.contains_key(&key) {
+            return Err(StoreError::AlreadyExists);
+        }
+        projects.insert(
+            key,
+            Project {
+                schema_version,
+                created_at_ms: now_ms(),
+                ops: Vec::new(),
+                snapshots: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
     fn append(&self, owner: &str, project: &str, op: OpInput) -> Result<Appended> {
         self.with(owner, project, |p| {
             if let Some(old) = p.ops.iter().find(|o| o.key == op.key) {
@@ -189,30 +210,5 @@ impl Store for MemoryStore {
             owner: owner.to_string(),
             id: project.to_string(),
         })
-    }
-}
-
-impl MemoryStore {
-    /// Creates a project owned by `owner` (a Gatehouse `sub`, or `local`). The [`Store::create_project`]
-    /// default keeps `local` for the server's own projects.
-    pub fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
-        let mut projects = self.projects.lock().unwrap();
-        let key = ProjectKey {
-            owner: owner.to_string(),
-            id: id.to_string(),
-        };
-        if projects.contains_key(&key) {
-            return Err(StoreError::AlreadyExists);
-        }
-        projects.insert(
-            key,
-            Project {
-                schema_version,
-                created_at_ms: now_ms(),
-                ops: Vec::new(),
-                snapshots: Vec::new(),
-            },
-        );
-        Ok(())
     }
 }

@@ -741,22 +741,18 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
     }
 }
 
-impl SqliteStore {
-    /// Creates a project owned by `owner` (a Gatehouse `sub`, or `local`). The [`Store::create_project`]
-    /// default keeps the old behaviour for the server's own projects.
-    pub fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
+impl Store for SqliteStore {
+    fn create_project(&self, id: &str, schema_version: u32) -> Result<()> {
+        self.create_project_for(id, schema_version, "local")
+    }
+
+    fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
         self.submit(Work::Create {
             id: id.to_string(),
             schema_version,
             owner: owner.to_string(),
         })
         .map(|_| ())
-    }
-}
-
-impl Store for SqliteStore {
-    fn create_project(&self, id: &str, schema_version: u32) -> Result<()> {
-        self.create_project_for(id, schema_version, "local")
     }
 
     fn append(&self, owner: &str, project: &str, op: OpInput) -> Result<Appended> {
