@@ -14,10 +14,14 @@ import {
 	lastProjectId,
 	listProjects,
 	newId,
+	packState,
 	persistent,
 	saveProject,
+	unpackState,
 	type ProjectSummary
 } from './projects';
+import { cloudCreate, cloudDelete, cloudList, cloudOpen, cloudRename, cloudSave, cloudStatus } from './projects-cloud';
+import { auth } from './auth.svelte';
 
 export type Layout = 'text' | 'canvas' | 'explorer';
 export const FORMATS = [
@@ -64,13 +68,19 @@ class Workspace {
 	/** Explorer focus mode: id of the focused table. */
 	focus = $state<string | null>(null);
 
-	/** Local project (IndexedDB). */
+	/** The open project: local (IndexedDB) or cloud (the server's store). */
 	projectId = $state<string | null>(null);
 	projectName = $state('shop-demo');
 	projects = $state.raw<ProjectSummary[]>([]);
 	saveState = $state<SaveState>('saved');
 	/** False when IndexedDB is unavailable: projects last for this session only. */
 	persistent = $state(true);
+	/** Where the open project lives: `local` (IndexedDB) or `cloud` (the server's store). */
+	storage = $state<'local' | 'cloud'>('local');
+	/** Whether the server offers cloud storage at all (signed in + reachable). */
+	cloudAvailable = $state(false);
+	/** Set while copying the local projects to the cloud. */
+	migrating = $state(false);
 
 	#timer: ReturnType<typeof setTimeout> | undefined;
 	#saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -81,18 +91,70 @@ class Workspace {
 	/** Open the last project, or the newest, or create the sample project. */
 	async boot() {
 		this.persistent = await persistent();
+		await auth.load();
+		if (auth.enabled && auth.user) {
+			const st = await cloudStatus();
+			this.cloudAvailable = st.on && st.reason === 'ok';
+		}
 		await this.refreshProjects();
 		const id = lastProjectId();
 		const target = this.projects.find((p) => p.id === id) ?? this.projects[0];
 		if (target) return this.openProject(target.id);
 		this.projectId = newId();
 		this.projectName = 'shop-demo';
+		this.storage = this.cloudAvailable ? 'cloud' : 'local';
 		await this.analyze();
 		await this.saveNow();
 	}
 
+	/** The list of the CURRENT storage side (the header shows one list at a time). */
 	async refreshProjects() {
+		if (this.storage === 'cloud' && this.cloudAvailable) {
+			const rows = await cloudList().catch(() => []);
+			this.projects = rows.map((p) => ({
+				id: p.id,
+				name: p.title || p.id,
+				format: 'dbml',
+				updatedAt: p.createdAt
+			}));
+			return;
+		}
 		this.projects = await listProjects().catch(() => []);
+	}
+
+	/** Switch the project list (and new saves) between IndexedDB and the server. */
+	async useStorage(which: 'local' | 'cloud') {
+		if (which === this.storage) return;
+		if (which === 'cloud') {
+			if (!auth.user) return auth.signIn();
+			if (!this.cloudAvailable) return;
+		}
+		if (this.saveState === 'unsaved' || this.saveState === 'error') await this.saveNow();
+		const from = this.storage;
+		this.storage = which;
+		if (from === 'local' && which === 'cloud') await this.#migrateLocalToCloud();
+		this.projectId = null;
+		await this.refreshProjects();
+		const target = this.projects[0];
+		if (target) await this.openProject(target.id);
+		else await this.newProject(this.projectName);
+	}
+
+	/** Copies every local project to the cloud once (idempotent by id). */
+	async #migrateLocalToCloud() {
+		if (this.migrating) return;
+		this.migrating = true;
+		try {
+			const local = await listProjects();
+			for (const s of local) {
+				const p = await getProject(s.id);
+				if (!p) continue;
+				await cloudCreate(p.id, p.name, 1).catch(() => {});
+				await cloudSave(p.id, `migrate-${s.updatedAt}`, packState(p), { state: packState(p) }).catch(() => {});
+			}
+		} finally {
+			this.migrating = false;
+		}
 	}
 
 	/** Debounced autosave after any change to the text or the canvas. */
@@ -139,8 +201,31 @@ class Workspace {
 
 	async openProject(id: string) {
 		if (this.saveState === 'unsaved') await this.saveNow();
+		if (this.storage === 'cloud' && this.cloudAvailable) {
+			const content = await cloudOpen(id).catch(() => null);
+			if (!content) return;
+			// resolved state = snapshot + every op's payload, replayed; the web writes one
+			// full-state op per save, so the newest state wins
+			const ops = content.ops ?? [];
+			const last = [...ops].reverse().find((o) => unpackState(o.payload) !== null);
+			const state = (last && unpackState(last.payload)) ?? (content.snapshot ? unpackState(content.snapshot.state) : null);
+			if (!state) return;
+			this.storage = 'cloud';
+			this.projectId = content.id;
+			const summary = this.projects.find((p) => p.id === content.id);
+			this.projectName = summary?.name ?? content.id;
+			this.format = state.format;
+			this.text = state.text;
+			this.erd = sanitizeErd(state.erd);
+			this.hidden = new Set();
+			this.focus = null;
+			await this.analyze(false);
+			this.saveState = 'saved';
+			return;
+		}
 		const p = await getProject(id);
 		if (!p) return;
+		this.storage = 'local';
 		this.projectId = p.id;
 		this.projectName = p.name;
 		this.format = p.format;
@@ -172,6 +257,9 @@ class Workspace {
 		const n = name.trim();
 		if (!n || n === this.projectName) return;
 		this.projectName = n;
+		if (this.storage === 'cloud' && this.cloudAvailable && this.projectId) {
+			await cloudRename(this.projectId, n).catch(() => {});
+		}
 		await this.saveNow();
 	}
 
@@ -180,9 +268,11 @@ class Workspace {
 		if (!id) return;
 		clearTimeout(this.#saveTimer);
 		// detach first, so a save still in flight cannot put it back in the list
+		const wasCloud = this.storage === 'cloud';
 		this.projectId = null;
 		this.projects = this.projects.filter((p) => p.id !== id);
-		await deleteProject(id).catch(() => {});
+		if (wasCloud && this.cloudAvailable) await cloudDelete(id).catch(() => {});
+		else await deleteProject(id).catch(() => {});
 		await this.refreshProjects();
 		const next = this.projects[0];
 		if (next) await this.openProject(next.id);

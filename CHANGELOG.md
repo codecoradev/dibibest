@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-beta.2] - 2026-12-08
+
+### Added
+
+- **Cloud projects in the web app** (#86): the workspace can save projects to the server's store —
+  a Local/Cloud switch in the project menu ("◍ This browser" / "☁ user"), the cloud side listed
+  from the server, opening reads the snapshot + replayed ops, saving appends an idempotent op and
+  a fresh snapshot in one call, rename/delete work on both sides. First cloud save of the session
+  offers copying the local projects over (idempotent by id).
+- **Server**: `title` on projects (schema v4 migration, returned in the list), `PATCH /projects/{id}`
+  rename (owner-checked), `POST /projects/{id}/ops` accepts `snapshotState` and snapshots it at the
+  appended op's seq (explicit `snapshotSeq` still wins), store contract gains rename.
+
 ## [0.2.0-beta.1] - 2026-12-07
 
 First public beta: bidirectional schema conversion (DBML ⇄ SQL ⇄ Prisma ⇄ ERD-JSON)

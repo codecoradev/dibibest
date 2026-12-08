@@ -98,7 +98,7 @@ async fn a_project_is_created_listed_opened_and_owned() {
         "POST",
         "/projects",
         Some(&cookie),
-        Some(r#"{ "id": "my-schema", "schemaVersion": 1 }"#.into()),
+        Some(r#"{ "id": "my-schema", "title": "My Schema", "schemaVersion": 1 }"#.into()),
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
@@ -119,6 +119,7 @@ async fn a_project_is_created_listed_opened_and_owned() {
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(body["projects"].as_array().unwrap().len(), 1);
     assert_eq!(body["projects"][0]["id"], "my-schema");
+    assert_eq!(body["projects"][0]["title"], "My Schema");
     let other = session_cookie(&fx, "user-2");
     let (status, body) = json_request(&app, "GET", "/projects", Some(&other), None).await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -156,6 +157,19 @@ async fn a_project_is_created_listed_opened_and_owned() {
         let (status, _) = json_request(&app, method, uri, Some(&other), body).await;
         assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{method} {uri}");
     }
+
+    // rename, then the list carries the new title
+    let (status, body) = json_request(
+        &app,
+        "PATCH",
+        "/projects/my-schema",
+        Some(&cookie),
+        Some(r#"{ "title": "Renamed" }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let (_, body) = json_request(&app, "GET", "/projects", Some(&cookie), None).await;
+    assert_eq!(body["projects"][0]["title"], "Renamed");
 
     // the owner deletes it, and the id is free again
     let (status, _) =

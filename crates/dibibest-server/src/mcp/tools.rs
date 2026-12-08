@@ -504,7 +504,7 @@ fn save_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
         .unwrap_or(1) as u32;
     let existed = store.owner_is(identity, id);
     if !existed {
-        if let Err(e) = store.create_project_for(id, schema_version, identity) {
+        if let Err(e) = store.create_project_for(id, id, schema_version, identity) {
             return tool_error(format!("error[store-refused]: {e}"));
         }
     }

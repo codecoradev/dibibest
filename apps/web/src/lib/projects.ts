@@ -104,6 +104,24 @@ function rememberLast(id: string) {
 	}
 }
 
+/** The op payload of one save: the whole editable state as one JSON document. */
+export function packState(p: { format: string; text: string; erd: ErdDoc | null }): string {
+	return JSON.stringify({ v: 1, format: p.format, text: p.text, erd: p.erd });
+}
+
+/** Unpack a saved payload back into the editable state. */
+export function unpackState(
+	payload: string
+): { format: string; text: string; erd: ErdDoc | null } | null {
+	try {
+		const v = JSON.parse(payload) as { v?: number; format: string; text: string; erd: ErdDoc | null };
+		if (v.v !== 1 || typeof v.text !== 'string') return null;
+		return { format: v.format, text: v.text, erd: v.erd ?? null };
+	} catch {
+		return null;
+	}
+}
+
 /** File extension → format id for import; `auto` lets the core detect it. */
 export function formatFromFileName(name: string): string {
 	const ext = name.toLowerCase().split('.').pop() ?? '';

@@ -25,7 +25,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// `PRAGMA user_version` of the schema below. A database with a higher number is from a newer build.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_1: &str = "
 CREATE TABLE projects (
@@ -127,6 +127,12 @@ DROP TABLE snapshots_v2;
 DROP TABLE projects_v2;
 ";
 
+/// v4 (issue #86, web cloud projects): a human-readable title next to the id — the list endpoint
+/// can name projects without fetching every snapshot.
+const MIGRATION_4: &str = "
+ALTER TABLE projects ADD COLUMN title TEXT NOT NULL DEFAULT '';
+";
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Jobs that may wait for the writer. A full queue answers [`StoreError::Busy`].
@@ -184,8 +190,14 @@ struct Shared {
 enum Work {
     Create {
         id: String,
+        title: String,
         schema_version: u32,
         owner: String,
+    },
+    Rename {
+        owner: String,
+        project: String,
+        title: String,
     },
     Append {
         owner: String,
@@ -447,6 +459,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         ))
         .map_err(map_err)?;
     }
+    if version < 4 {
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;{MIGRATION_4}PRAGMA user_version = 4;COMMIT;"
+        ))
+        .map_err(map_err)?;
+    }
     Ok(())
 }
 
@@ -616,6 +634,7 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
     match work {
         Work::Create {
             id,
+            title,
             schema_version,
             owner,
         } => {
@@ -632,10 +651,26 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
                 return Err(StoreError::AlreadyExists);
             }
             conn.execute(
-                "INSERT INTO projects (owner, id, schema_version, seq, created_at_ms) VALUES (?1, ?2, ?3, 0, ?4)",
-                params![owner, id, schema_version, now_ms()],
+                "INSERT INTO projects (owner, id, title, schema_version, seq, created_at_ms) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                params![owner, id, title, schema_version, now_ms()],
             )
             .map_err(map_err)?;
+            Ok(Reply::Done)
+        }
+        Work::Rename {
+            owner,
+            project,
+            title,
+        } => {
+            let n = conn
+                .execute(
+                    "UPDATE projects SET title = ?3 WHERE owner = ?1 AND id = ?2",
+                    params![owner, project, title],
+                )
+                .map_err(map_err)?;
+            if n == 0 {
+                return Err(StoreError::NotFound);
+            }
             Ok(Reply::Done)
         }
         Work::Append { owner, project, op } => {
@@ -743,14 +778,30 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
 
 impl Store for SqliteStore {
     fn create_project(&self, id: &str, schema_version: u32) -> Result<()> {
-        self.create_project_for(id, schema_version, "local")
+        self.create_project_for(id, "", schema_version, "local")
     }
 
-    fn create_project_for(&self, id: &str, schema_version: u32, owner: &str) -> Result<()> {
+    fn create_project_for(
+        &self,
+        id: &str,
+        title: &str,
+        schema_version: u32,
+        owner: &str,
+    ) -> Result<()> {
         self.submit(Work::Create {
             id: id.to_string(),
+            title: title.to_string(),
             schema_version,
             owner: owner.to_string(),
+        })
+        .map(|_| ())
+    }
+
+    fn rename_project(&self, owner: &str, project: &str, title: &str) -> Result<()> {
+        self.submit(Work::Rename {
+            owner: owner.to_string(),
+            project: project.to_string(),
+            title: title.to_string(),
         })
         .map(|_| ())
     }
@@ -866,16 +917,17 @@ impl Store for SqliteStore {
     fn projects_of(&self, owner: &str) -> Result<Vec<ProjectSummary>> {
         self.read(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT id, owner, schema_version, seq, created_at_ms FROM projects
+                "SELECT id, owner, title, schema_version, seq, created_at_ms FROM projects
                  WHERE owner = ?1 ORDER BY created_at_ms, id",
             )?;
             let rows = stmt.query_map(params![owner], |r| {
                 Ok(ProjectSummary {
                     id: r.get(0)?,
                     owner: r.get(1)?,
-                    schema_version: r.get::<_, i64>(2)? as u32,
-                    seq: r.get::<_, i64>(3)? as u64,
-                    created_at_ms: r.get(4)?,
+                    title: r.get(2)?,
+                    schema_version: r.get::<_, i64>(3)? as u32,
+                    seq: r.get::<_, i64>(4)? as u64,
+                    created_at_ms: r.get(5)?,
                 })
             })?;
             rows.collect()
