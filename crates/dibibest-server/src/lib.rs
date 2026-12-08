@@ -13,6 +13,7 @@ pub mod limit;
 pub mod live;
 pub mod lock;
 pub mod mcp;
+pub mod projects;
 pub mod static_files;
 
 use app::{router, AppState};

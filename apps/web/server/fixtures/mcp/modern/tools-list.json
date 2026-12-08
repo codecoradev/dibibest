@@ -31,7 +31,11 @@
               "convert_schema",
               "render_diagram",
               "detect_format",
-              "list_formats"
+              "list_formats",
+              "list_projects",
+              "open_project",
+              "save_project",
+              "delete_project"
             ]
           },
           {
