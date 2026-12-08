@@ -221,6 +221,29 @@ pub fn ownership_the_creator_is_listed_and_nothing_leaks_across_owners<S: Store>
     assert!(s.projects_of("someone-else").unwrap().is_empty());
 }
 
+pub fn the_same_id_for_two_owners_is_two_projects_and_no_cross_access<S: Store>(s: &S) {
+    // the trait's create makes `local` projects; the second owner needs the adapter method, so
+    // this case pins that `local` projects are invisible under another owner's name
+    s.create_project("a", 1).unwrap();
+    s.append("local", "a", op("k1", "u", "p")).unwrap();
+    assert!(!s.owner_is("someone-else", "a"));
+    assert!(s.projects_of("someone-else").unwrap().is_empty());
+    assert!(matches!(
+        s.ops_after("someone-else", "a", 0, 10),
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        s.latest_seq("someone-else", "a"),
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        s.delete_project("someone-else", "a"),
+        Err(StoreError::NotFound)
+    ));
+    // the real project is untouched
+    assert_eq!(s.latest_seq("local", "a").unwrap(), 1);
+}
+
 pub fn delete_removes_the_log_and_the_snapshots_and_then_the_project_is_unknown<S: Store>(s: &S) {
     s.create_project("a", 1).unwrap();
     s.append("local", "a", op("k1", "u", "p")).unwrap();
@@ -256,6 +279,7 @@ macro_rules! store_contract {
             a_snapshot_never_changes_the_log,
             a_snapshot_plus_the_log_after_it_restores_the_state,
             ownership_the_creator_is_listed_and_nothing_leaks_across_owners,
+            the_same_id_for_two_owners_is_two_projects_and_no_cross_access,
             delete_removes_the_log_and_the_snapshots_and_then_the_project_is_unknown
         );
     };
