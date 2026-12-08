@@ -183,8 +183,11 @@ class Workspace {
 		this.saveState = 'saving';
 		try {
 			if (this.storage === 'cloud' && this.cloudAvailable) {
-				// one op with the whole editable state, idempotent by the save's timestamp;
-				// the server snapshots it at the appended seq in the same call
+				// create on first save, then append: one op with the whole editable state,
+				// idempotent by the save's timestamp; the server snapshots it at the appended seq
+				if (!this.projects.some((p) => p.id === snap.id) && this.projectId === snap.id) {
+					await cloudCreate(snap.id, snap.name).catch(() => {});
+				}
 				await cloudSave(snap.id, `save-${snap.updatedAt}`, packState(snap), { state: packState(snap) });
 			} else {
 				await saveProject(snap);
