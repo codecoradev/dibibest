@@ -344,7 +344,7 @@ describe('auth', () => {
 		expect(d._meta['io.modelcontextprotocol/serverInfo'].name).toBe('dibibest');
 
 		const list = ((await (await modern('tools/list')).json()) as any).result;
-		expect(list.tools.map((t: { name: string }) => t.name)).toEqual(['convert_schema', 'render_diagram', 'list_formats']);
+		expect(list.tools.map((t: { name: string }) => t.name)).toEqual(['convert_schema', 'render_diagram', 'detect_format', 'list_formats']);
 		expect(list.ttlMs).toBeGreaterThan(0);
 		expect(list.cacheScope).toBe('private');
 		expect(list.resultType).toBe('complete');
@@ -391,11 +391,11 @@ describe('auth', () => {
 		);
 		expect(((await init.json()) as any).result.protocolVersion).toBe('2025-06-18');
 		const legacyList = await handleMcp(post({ jsonrpc: '2.0', id: 3, method: 'tools/list' }, { authorization: bearer, 'mcp-protocol-version': '2025-06-18' }), ENV, core, fetcher);
-		expect(((await legacyList.json()) as any).result.tools).toHaveLength(3);
+		expect(((await legacyList.json()) as any).result.tools).toHaveLength(4);
 	});
 
 	test('unknown method → JSON-RPC -32601', async () => {
-		const { res, body } = await rpc('resources/list', {});
+		const { res, body } = await rpc('does/not/exist', {});
 		expect(res.status).toBe(200);
 		expect(body.error.code).toBe(-32601);
 	});
@@ -405,14 +405,14 @@ describe('protocol', () => {
 	test('initialize negotiates the version', async () => {
 		const { body } = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
 		expect(body.result.protocolVersion).toBe('2025-06-18');
-		expect(body.result.capabilities).toEqual({ tools: {} });
+		expect(body.result.capabilities).toEqual({ tools: {}, resources: { list: {} }, prompts: { list: {} } });
 		const other = await rpc('initialize', { protocolVersion: '2030-01-01' });
 		expect(other.body.result.protocolVersion).toBe('2025-11-25');
 	});
 
 	test('tools/list matches the stdio server', async () => {
 		const { body } = await rpc('tools/list', {});
-		expect(body.result.tools.map((t: { name: string }) => t.name)).toEqual(['convert_schema', 'render_diagram', 'list_formats']);
+		expect(body.result.tools.map((t: { name: string }) => t.name)).toEqual(['convert_schema', 'render_diagram', 'detect_format', 'list_formats']);
 	});
 
 	test('list_formats comes from the core registry', async () => {

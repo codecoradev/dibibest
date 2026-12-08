@@ -13,6 +13,7 @@
 import { type Env, discover, json } from './auth';
 import type { Core, Fidelity } from './core';
 import { TokenError, verifyAccessToken } from './jwt';
+import { promptsGet, promptsList, resourcesList, resourcesRead } from './catalog';
 import { isPat, verifyPat } from './pat';
 import { rateLimit, rpmOf, type Now } from './ratelimit';
 
@@ -160,9 +161,19 @@ const TOOLS = [
 			properties: {
 				source: { type: 'string', description: 'Schema source text (DBML, SQL DDL or Prisma schema)' },
 				from: { type: 'string', description: 'Source format id; auto-detected when omitted', enum: FORMATS },
-				to: { type: 'string', description: 'Target format id', enum: FORMATS }
+				to: { type: 'string', description: 'Target format id', enum: FORMATS },
+				fidelity_detail: {
+					type: 'string',
+					description: 'Fidelity granularity: summary (default, one line per category) or full (also lists every dropped item)',
+					enum: ['summary', 'full']
+				}
 			},
 			required: ['source', 'to']
+		},
+		outputSchema: {
+			type: 'object',
+			properties: { output: { type: 'string' }, fidelity: { type: 'object' } },
+			required: ['output', 'fidelity']
 		},
 		annotations: { readOnlyHint: true, openWorldHint: false }
 	},
@@ -170,7 +181,7 @@ const TOOLS = [
 		name: 'render_diagram',
 		title: 'Render the ERD as SVG',
 		description:
-			'Draw the entity-relationship diagram of a schema as a standalone SVG image (tables, columns with PK/FK, relations). Returns the SVG markup; save it as a .svg file or embed it.',
+			'Draw the entity-relationship diagram of a schema as a standalone SVG image (tables, columns with PK/FK, relations). Returns the SVG markup plus an image content block; save it as a .svg file or embed it.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -179,6 +190,33 @@ const TOOLS = [
 				theme: { type: 'string', description: 'Colour scheme (default dark)', enum: ['dark', 'light'] }
 			},
 			required: ['source']
+		},
+		outputSchema: {
+			type: 'object',
+			properties: { svg: { type: 'string' }, width: { type: 'number' }, height: { type: 'number' } },
+			required: ['svg', 'width', 'height']
+		},
+		annotations: { readOnlyHint: true, openWorldHint: false }
+	},
+	{
+		name: 'detect_format',
+		title: 'Detect the schema format',
+		description:
+			"Ask which format a schema is written in (dbml, sql, sql:mysql, sql:sqlite, prisma, erdjson) without converting. 'certain' = structural match; 'heuristic' = best guess. Undetectable input is a tool error with a hint to pass an explicit `from`.",
+		inputSchema: {
+			type: 'object',
+			properties: {
+				source: { type: 'string', description: 'Schema source text in any supported format' }
+			},
+			required: ['source']
+		},
+		outputSchema: {
+			type: 'object',
+			properties: {
+				format: { type: 'string', enum: FORMATS },
+				confidence: { type: 'string', enum: ['certain', 'heuristic'] }
+			},
+			required: ['format', 'confidence']
 		},
 		annotations: { readOnlyHint: true, openWorldHint: false }
 	},
@@ -199,6 +237,57 @@ function fidelityText(f: Fidelity): string {
 
 const toolError = (text: string) => ({ content: [{ type: 'text', text }], isError: true });
 
+/** Stable `error[unknown-format]` message: the invalid id, the valid ids, the nearest valid id (edit distance). */
+function unknownFormat(id: string): string {
+	let best: { name: string; d: number } | undefined;
+	for (const candidate of FORMATS) {
+		const d = editDistance(id, candidate);
+		if (!best || d < best.d) best = { name: candidate, d };
+	}
+	const hint = best && best.name !== id ? `did you mean \`${best.name}\`?` : 'pass `from` when the input is not one of them';
+	return `error[unknown-format]: unknown format id \`${id}\`; valid ids: ${FORMATS.join(', ')} ; ${hint}`;
+}
+
+function editDistance(a: string, b: string): number {
+	const prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+	for (let i = 1; i <= a.length; i++) {
+		let diag = prev[0];
+		prev[0] = i;
+		for (let j = 1; j <= b.length; j++) {
+			const keep = prev[j];
+			prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+			diag = keep;
+		}
+	}
+	return prev[b.length];
+}
+
+/** Detect the format of `src`; mirrors `dibibest_core::detect_format` (the WASM core does the same in `convert`). */
+function detectFormat(src: string): string | null {
+	const t = src.trimStart();
+	const head = t.slice(0, 4096).toUpperCase();
+	if (t.startsWith('{') && t.includes('"nodes"') && t.includes('"edges"')) return 'erdjson';
+	if (t.startsWith('Project ') || t.startsWith('Table ') || t.startsWith('Enum ')) return 'dbml';
+	if (t.startsWith('model ') && t.includes('{') && t.includes('datasource')) return 'prisma';
+	if (head.includes('CREATE TABLE') || head.includes('CREATE INDEX')) return 'sql';
+	return null;
+}
+
+/** MCP image content block for an SVG document: the bytes base64-encoded. */
+function svgImageContent(svg: string) {
+	const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+	const bytes = new TextEncoder().encode(svg);
+	let out = '';
+	for (let i = 0; i < bytes.length; i += 3) {
+		const b0 = bytes[i], b1 = bytes[i + 1] ?? 0, b2 = bytes[i + 2] ?? 0;
+		const n = (b0 << 16) | (b1 << 8) | b2;
+		out += ALPHABET[(n >> 18) & 63] + ALPHABET[(n >> 12) & 63];
+		out += i + 1 < bytes.length ? ALPHABET[(n >> 6) & 63] : '=';
+		out += i + 2 < bytes.length ? ALPHABET[n & 63] : '=';
+	}
+	return { type: 'image', data: out, mimeType: 'image/svg+xml' };
+}
+
 async function callTool(name: unknown, args: Record<string, unknown>, core: Core) {
 	if (name === 'list_formats') {
 		const r = await core({ op: 'formats' });
@@ -214,10 +303,13 @@ async function callTool(name: unknown, args: Record<string, unknown>, core: Core
 		) {
 			return toolError('error: `source` must be a string, `from` a format id and `theme` dark or light');
 		}
+		if (typeof from === 'string' && from !== '' && from !== 'auto' && !FORMATS.includes(from)) {
+			return toolError(unknownFormat(from));
+		}
 		const r = await core({ op: 'svg', src: source, from: from ?? 'auto', theme: theme ?? 'dark' });
 		if (!r.ok) return toolError(`error: ${r.error}`);
 		return {
-			content: [{ type: 'text', text: r.svg ?? '' }],
+			content: [{ type: 'text', text: r.svg ?? '' }, svgImageContent(r.svg ?? '')],
 			structuredContent: { svg: r.svg, width: r.width, height: r.height },
 			isError: false
 		};
@@ -227,12 +319,46 @@ async function callTool(name: unknown, args: Record<string, unknown>, core: Core
 		if (typeof source !== 'string' || typeof to !== 'string' || (from !== undefined && typeof from !== 'string')) {
 			return toolError('error: `source` and `to` must be strings (and `from`, when given)');
 		}
+		if (!FORMATS.includes(to)) return toolError(unknownFormat(to));
+		if (typeof from === 'string' && from !== '' && from !== 'auto' && !FORMATS.includes(from)) {
+			return toolError(unknownFormat(from));
+		}
+		const detail = args.fidelity_detail;
+		if (detail !== undefined && detail !== 'summary' && detail !== 'full') {
+			return toolError(`error[invalid-argument]: fidelity_detail must be "summary" or "full" (got ${JSON.stringify(detail)})`);
+		}
 		const r = await core({ op: 'convert', src: source, from: from ?? 'auto', to });
 		if (!r.ok) return toolError(`error: ${r.error}`);
 		const output = r.output ?? '';
+		let text = `${output}\n\n-- fidelity --\n${fidelityText(r.fidelity!)}`;
+		if (detail === 'full') {
+			text += `\n\n-- dropped --\n${(r.fidelity?.dropped ?? []).join('\n')}`;
+		}
 		return {
-			content: [{ type: 'text', text: `${output}\n\n-- fidelity --\n${fidelityText(r.fidelity!)}` }],
+			content: [{ type: 'text', text }],
 			structuredContent: { output, fidelity: r.fidelity },
+			isError: false
+		};
+	}
+	if (name === 'detect_format') {
+		const { source } = args;
+		if (typeof source !== 'string') return toolError('error: `source` must be a string');
+		const id = detectFormat(source);
+		if (!id) {
+			return toolError(
+				'error[undetectable]: could not detect the source format from the input; pass an explicit `from` (one of: dbml, sql, sql:mysql, sql:sqlite, prisma, erdjson) or `to` with `list_formats`'
+			);
+		}
+		const structural =
+			(source.startsWith('{') && source.includes('"nodes"') && source.includes('"edges"')) ||
+			source.startsWith('Project ') ||
+			source.startsWith('Table ') ||
+			source.startsWith('Enum ') ||
+			source.startsWith('model ');
+		const confidence = structural ? 'certain' : 'heuristic';
+		return {
+			content: [{ type: 'text', text: `${id} (${confidence})` }],
+			structuredContent: { format: id, confidence },
 			isError: false
 		};
 	}
@@ -248,7 +374,7 @@ async function dispatch(msg: RpcMessage, core: Core): Promise<object> {
 			const version = typeof asked === 'string' && PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0];
 			return rpcResult(id, {
 				protocolVersion: version,
-				capabilities: { tools: {} },
+				capabilities: { tools: {}, resources: { list: {} }, prompts: { list: {} } },
 				serverInfo: { name: 'dibibest', title: 'dibibest — bidirectional schema conversion', version: VERSION }
 			});
 		}
@@ -259,6 +385,19 @@ async function dispatch(msg: RpcMessage, core: Core): Promise<object> {
 		case 'tools/call': {
 			const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
 			return rpcResult(id, await callTool(params.name, args as Record<string, unknown>, core));
+		}
+		case 'resources/list':
+			return rpcResult(id, resourcesList());
+		case 'resources/read': {
+			const uri = typeof params.uri === 'string' ? params.uri : undefined;
+			const read = resourcesRead(uri);
+			return read.ok ? rpcResult(id, read.value) : rpcError(id, -32602, read.error);
+		}
+		case 'prompts/list':
+			return rpcResult(id, promptsList());
+		case 'prompts/get': {
+			const got = promptsGet(params as Record<string, unknown>);
+			return got.ok ? rpcResult(id, got.value) : rpcError(id, -32602, got.error);
 		}
 		default:
 			return rpcError(id, -32601, `method not found: ${String(msg.method)}`);

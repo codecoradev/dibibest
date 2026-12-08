@@ -9,6 +9,7 @@
 //! A request is modern when it is not `initialize` and either carries the version in `_meta` or is
 //! `server/discover`.
 
+use super::catalog;
 use super::tools;
 use axum::http::HeaderMap;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -67,7 +68,7 @@ pub async fn legacy(rpc: &Value, method: &str) -> Value {
                 &id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": { "tools": {} },
+                    "capabilities": { "tools": {}, "resources": { "list": {} }, "prompts": { "list": {} } },
                     "serverInfo": { "name": "dibibest", "title": "dibibest — bidirectional schema conversion", "version": VERSION }
                 }),
             )
@@ -75,6 +76,18 @@ pub async fn legacy(rpc: &Value, method: &str) -> Value {
         "ping" => result(&id, json!({})),
         "tools/list" => result(&id, json!({ "tools": tools::definitions() })),
         "tools/call" => result(&id, call_tool(&params).await),
+        "resources/list" => result(&id, catalog::resources_list()),
+        "resources/read" => {
+            match catalog::resources_read(params.get("uri").and_then(Value::as_str)) {
+                Ok(r) => result(&id, r),
+                Err(m) => error(&id, -32602, &m),
+            }
+        }
+        "prompts/list" => result(&id, catalog::prompts_list()),
+        "prompts/get" => match catalog::prompts_get(&params) {
+            Ok(r) => result(&id, r),
+            Err(m) => error(&id, -32602, &m),
+        },
         other => error(&id, -32601, &format!("method not found: {other}")),
     }
 }
