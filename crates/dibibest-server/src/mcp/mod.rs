@@ -14,6 +14,7 @@
 //! The behaviour is pinned by the 55 fixtures in `apps/web/server/fixtures/mcp`, which the TypeScript server
 //! passed first.
 
+mod catalog;
 mod meta;
 mod rpc;
 mod tools;

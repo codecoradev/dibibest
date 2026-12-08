@@ -10,15 +10,38 @@
           "params": {
             "protocolVersion": "2025-06-18",
             "capabilities": {},
-            "clientInfo": {"name": "claude-ai", "version": "0.1"}
+            "clientInfo": {
+              "name": "claude-ai",
+              "version": "0.1"
+            }
           }
         }
       },
       "expect": {
         "status": 200,
         "body": [
-          {"path": ["result", "protocolVersion"], "equals": "2025-06-18"},
-          {"path": ["result", "capabilities"], "equals": {"tools": {}}}
+          {
+            "path": [
+              "result",
+              "protocolVersion"
+            ],
+            "equals": "2025-06-18"
+          },
+          {
+            "path": [
+              "result",
+              "capabilities"
+            ],
+            "equals": {
+              "tools": {},
+              "resources": {
+                "list": {}
+              },
+              "prompts": {
+                "list": {}
+              }
+            }
+          }
         ]
       }
     }
