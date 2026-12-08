@@ -3,16 +3,31 @@
   "steps": [
     {
       "request": {
-        "headers": {"mcp-protocol-version": "2025-06-18"},
-        "body": {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}
+        "headers": {
+          "mcp-protocol-version": "2025-06-18"
+        },
+        "body": {
+          "jsonrpc": "2.0",
+          "id": 3,
+          "method": "tools/list",
+          "params": {}
+        }
       },
       "expect": {
         "status": 200,
         "body": [
           {
-            "path": ["result", "tools"],
+            "path": [
+              "result",
+              "tools"
+            ],
             "map": "name",
-            "equals": ["convert_schema", "render_diagram", "list_formats"]
+            "equals": [
+              "convert_schema",
+              "render_diagram",
+              "detect_format",
+              "list_formats"
+            ]
           }
         ]
       }

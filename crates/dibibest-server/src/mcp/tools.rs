@@ -30,16 +30,22 @@ pub fn definitions() -> Value {
                 "properties": {
                     "source": { "type": "string", "description": "Schema source text (DBML, SQL DDL or Prisma schema)" },
                     "from": { "type": "string", "description": "Source format id; auto-detected when omitted", "enum": FORMATS },
-                    "to": { "type": "string", "description": "Target format id", "enum": FORMATS }
+                    "to": { "type": "string", "description": "Target format id", "enum": FORMATS },
+                    "fidelity_detail": { "type": "string", "description": "Fidelity granularity: summary (default, one line per category) or full (also lists every dropped item)", "enum": ["summary", "full"] }
                 },
                 "required": ["source", "to"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": { "output": { "type": "string" }, "fidelity": { "type": "object" } },
+                "required": ["output", "fidelity"]
             },
             "annotations": annotations()
         },
         {
             "name": "render_diagram",
             "title": "Render the ERD as SVG",
-            "description": "Draw the entity-relationship diagram of a schema as a standalone SVG image (tables, columns with PK/FK, relations). Returns the SVG markup; save it as a .svg file or embed it.",
+            "description": "Draw the entity-relationship diagram of a schema as a standalone SVG image (tables, columns with PK/FK, relations). Returns the SVG markup plus an image content block; save it as a .svg file or embed it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -48,6 +54,34 @@ pub fn definitions() -> Value {
                     "theme": { "type": "string", "description": "Colour scheme (default dark)", "enum": ["dark", "light"] }
                 },
                 "required": ["source"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "svg": { "type": "string" }, "width": { "type": "number" }, "height": { "type": "number" }
+                },
+                "required": ["svg", "width", "height"]
+            },
+            "annotations": annotations()
+        },
+        {
+            "name": "detect_format",
+            "title": "Detect the schema format",
+            "description": "Ask which format a schema is written in (dbml, sql, sql:mysql, sql:sqlite, prisma, erdjson) without converting. 'certain' = structural match; 'heuristic' = best guess. Undetectable input is a tool error with a hint to pass an explicit `from`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Schema source text in any supported format" }
+                },
+                "required": ["source"]
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": FORMATS },
+                    "confidence": { "type": "string", "enum": ["certain", "heuristic"] }
+                },
+                "required": ["format", "confidence"]
             },
             "annotations": annotations()
         },
@@ -65,6 +99,90 @@ fn tool_error(text: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": text.into() }], "isError": true })
 }
 
+/// Stable `error[unknown-format]` message: the invalid id, the valid ids and the nearest valid id by edit
+/// distance (the error catalog, `docs/mcp-errors.md`; the text matches the stdio server).
+fn unknown_format(id: &str) -> String {
+    let ids = FORMATS.to_vec();
+    let mut best: Option<(&str, usize)> = None;
+    for candidate in ids.iter() {
+        let d = edit_distance(id, candidate);
+        if best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((candidate, d));
+        }
+    }
+    let hint = match best {
+        Some((name, _)) if name != id => format!("did you mean `{name}`?"),
+        _ => "pass `from` when the input is not one of them".to_string(),
+    };
+    format!(
+        "error[unknown-format]: unknown format id `{id}`; valid ids: {} ; {hint}",
+        ids.join(", ")
+    )
+}
+
+/// Levenshtein edit distance, small inputs only (format ids).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push(if ca == cb {
+                prev[j]
+            } else {
+                1 + prev[j].min(prev[j + 1]).min(cur[j])
+            });
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// `true` when `detect_format`'s match rests on a structural marker of the format, not just a guess.
+fn is_structural_match(id: &str, src: &str) -> bool {
+    let t = src.trim_start();
+    let head: String = t.chars().take(4096).collect();
+    let head = head.to_ascii_uppercase();
+    match id {
+        // A JSON object carrying nodes+edges keys is the ERD-JSON contract itself.
+        "erdjson" => t.starts_with('{') && t.contains("\"nodes\"") && t.contains("\"edges\""),
+        "dbml" => t.starts_with("Project ") || t.starts_with("Table ") || t.starts_with("Enum "),
+        "sql" => head.contains("CREATE TABLE") || head.contains("CREATE INDEX"),
+        "prisma" => t.contains("model ") && t.contains('{') && t.contains("datasource"),
+        _ => false,
+    }
+}
+
+/// MCP image content block for an SVG document: the bytes base64-encoded. Minimal standard-base64
+/// encoder (no external dependency), same as the stdio server's.
+fn svg_image_content(svg: &str) -> Value {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let data = svg.as_bytes();
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            chunk.get(1).copied().unwrap_or(0) as u32,
+            chunk.get(2).copied().unwrap_or(0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    json!({ "type": "image", "data": out, "mimeType": "image/svg+xml" })
+}
+
 /// What a tool call answers. It does CPU work, so the caller runs it off the async threads.
 pub fn call(name: Option<&Value>, args: &Value) -> Value {
     match name.and_then(Value::as_str) {
@@ -74,6 +192,7 @@ pub fn call(name: Option<&Value>, args: &Value) -> Value {
         }),
         Some("render_diagram") => render_diagram(args),
         Some("convert_schema") => convert_schema(args),
+        Some("detect_format") => detect_format_tool(args),
         Some(other) => tool_error(format!("unknown tool: {other}")),
         None => tool_error(format!(
             "unknown tool: {}",
@@ -101,6 +220,11 @@ fn render_diagram(args: &Value) -> Value {
     let Ok(from) = optional_text(args, "from") else {
         return bad();
     };
+    if let Some(f) = args.get("from").and_then(Value::as_str) {
+        if !f.is_empty() && f != "auto" && !FORMATS.contains(&f) {
+            return tool_error(unknown_format(f));
+        }
+    }
     let theme = match args.get("theme") {
         None => Theme::Dark,
         Some(Value::String(t)) if t == "dark" || t == "light" => {
@@ -115,7 +239,10 @@ fn render_diagram(args: &Value) -> Value {
     };
     match render_source(source, from, &opts) {
         Ok(svg) => json!({
-            "content": [{ "type": "text", "text": svg.svg }],
+            "content": [
+                { "type": "text", "text": svg.svg },
+                svg_image_content(&svg.svg)
+            ],
             "structuredContent": { "svg": svg.svg, "width": svg.width, "height": svg.height },
             "isError": false
         }),
@@ -131,27 +258,53 @@ fn convert_schema(args: &Value) -> Value {
     ) else {
         return bad();
     };
+    if !FORMATS.contains(&to) {
+        return tool_error(unknown_format(to));
+    }
+    let detail = match args.get("fidelity_detail").and_then(Value::as_str) {
+        None => "summary",
+        Some(d @ ("summary" | "full")) => d,
+        Some(other) => {
+            return tool_error(format!(
+                "error[invalid-argument]: fidelity_detail must be \"summary\" or \"full\" (got {other:?})"
+            ))
+        }
+    };
     let Ok(from) = optional_text(args, "from") else {
         return bad();
     };
+    if let Some(f) = args.get("from").and_then(Value::as_str) {
+        if !f.is_empty() && f != "auto" && !FORMATS.contains(&f) {
+            return tool_error(unknown_format(f));
+        }
+    }
     let from = match from.filter(|f| *f != "auto") {
         Some(f) => f.to_string(),
-        None => {
-            match detect_format(source) {
-                Some(f) => f.to_string(),
-                None => {
-                    return tool_error("error: could not detect the format; expected DBML, SQL, Prisma or ERD-JSON");
-                }
+        None => match detect_format(source) {
+            Some(f) => f.to_string(),
+            None => {
+                return tool_error("error[undetectable]: could not detect the source format from the input; pass an explicit `from` (one of: dbml, sql, sql:mysql, sql:sqlite, prisma, erdjson) or `to` with `list_formats`");
             }
-        }
+        },
     };
     match default_registry().convert_explicit(source, &FormatId::new(from), &FormatId::new(to)) {
         Ok(c) => {
-            let text = format!(
+            let mut text = format!(
                 "{}\n\n-- fidelity --\n{}",
                 c.output,
                 fidelity_text(&c.fidelity)
             );
+            if detail == "full" {
+                text.push_str("\n\n-- dropped --\n");
+                text.push_str(
+                    &c.fidelity
+                        .dropped
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
             json!({
                 "content": [{ "type": "text", "text": text }],
                 "structuredContent": { "output": c.output, "fidelity": c.fidelity },
@@ -159,6 +312,28 @@ fn convert_schema(args: &Value) -> Value {
             })
         }
         Err(e) => tool_error(format!("error: {e}")),
+    }
+}
+
+/// The `detect_format` tool: the core's heuristic plus a structural check for the confidence.
+fn detect_format_tool(args: &Value) -> Value {
+    let Some(source) = args.get("source").and_then(Value::as_str) else {
+        return tool_error("error: `source` must be a string");
+    };
+    match detect_format(source) {
+        Some(id) => {
+            let confidence = if is_structural_match(id, source) {
+                "certain"
+            } else {
+                "heuristic"
+            };
+            json!({
+                "content": [{ "type": "text", "text": format!("{id} ({confidence})") }],
+                "structuredContent": { "format": id, "confidence": confidence },
+                "isError": false
+            })
+        }
+        None => tool_error("error[undetectable]: could not detect the source format from the input; pass an explicit `from` (one of: dbml, sql, sql:mysql, sql:sqlite, prisma, erdjson) or `to` with `list_formats`"),
     }
 }
 
