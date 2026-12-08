@@ -109,6 +109,14 @@ class Workspace {
 		if (auth.enabled && auth.user) {
 			const st = await cloudStatus();
 			this.cloudAvailable = st.on && st.reason === 'ok';
+			if (this.cloudAvailable) {
+				// the chosen side survives reloads; signed-in users default to their cloud
+				try {
+					this.storage = localStorage.getItem('dibibest:storage') === 'local' ? 'local' : 'cloud';
+				} catch {
+					this.storage = 'cloud';
+				}
+			}
 		}
 		await this.refreshProjects();
 		const id = lastProjectId();
@@ -116,7 +124,7 @@ class Workspace {
 		if (target) return this.openProject(target.id);
 		this.projectId = newId();
 		this.projectName = 'shop-demo';
-		this.storage = this.cloudAvailable ? 'cloud' : 'local';
+		if (this.storage !== 'cloud' || !this.cloudAvailable) this.storage = 'local';
 		await this.analyze();
 		await this.saveNow();
 	}
@@ -146,6 +154,11 @@ class Workspace {
 		if (this.saveState === 'unsaved' || this.saveState === 'error') await this.saveNow();
 		const from = this.storage;
 		this.storage = which;
+		try {
+			localStorage.setItem('dibibest:storage', which);
+		} catch {
+			/* storage blocked: the choice lasts for the session */
+		}
 		if (from === 'local' && which === 'cloud') await this.#migrateLocalToCloud();
 		this.projectId = null;
 		await this.refreshProjects();
