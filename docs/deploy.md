@@ -1,6 +1,20 @@
 # Deploying the server (one container, one VPS)
 
-The image built by the root `Dockerfile` holds the Rust server (`crates/dibibest-server`) and the built web app. It is
+The image built by the root `Dockerfile` holds the Rust server (`crates/dibibest-server`), the built web app, and —
+since the all-in-one change — also the stdio MCP binary (`dibibest-mcp`) and the CLI (`dibibest-cli`) at
+`/usr/local/bin/`. The server stays the entrypoint; the other two tools run with an entrypoint override:
+
+```bash
+# the stdio MCP binary, driven by an MCP client over stdin
+docker run -i --rm --entrypoint /usr/local/bin/dibibest-mcp ghcr.io/codecoradev/dibibest:<tag>
+# the CLI
+docker run --rm --entrypoint /usr/local/bin/dibibest-cli ghcr.io/codecoradev/dibibest:<tag> formats
+```
+
+The separate `ghcr.io/codecoradev/dibibest-mcp` image (built by `release-mcp.yml`) still exists for a minimal
+scratch image, but the all-in-one `dibibest` image is enough for both purposes.
+
+It is
 one container with one process. This is the plan for moving `dibibest.codecora.dev` from Cloudflare Pages
 ([deploy-web.md](deploy-web.md)) to a VPS; epic #84, issue #95. The example compose file is
 [`docker-compose.yml`](../docker-compose.yml).
