@@ -55,10 +55,13 @@ async function api<T>(method: string, uri: string, body?: unknown): Promise<T> {
 		/* non-JSON (an SPA page behind a stale server): handled below */
 	}
 	if (!res.ok) {
-		const why =
+		const err = new Error(
 			(json as { error?: string } | null)?.error ??
-			(res.status === 401 ? 'sign in to use cloud projects' : `HTTP ${res.status}`);
-		throw new Error(why);
+				(res.status === 401 ? 'sign in to use cloud projects' : `HTTP ${res.status}`)
+		) as Error & { status?: number; body?: unknown };
+		err.status = res.status;
+		err.body = json;
+		throw err;
 	}
 	return json as T;
 }
@@ -82,18 +85,33 @@ export async function cloudOpen(id: string, after?: number, limit?: number): Pro
 }
 
 /** One save = one op (idempotent by `key`); with `state`, also a snapshot at the appended seq. */
+export class StaleBaseError extends Error {
+	cloudSeq: number;
+	constructor(cloudSeq: number) {
+		super('the server version changed since you opened this project');
+		this.cloudSeq = cloudSeq;
+	}
+}
+
 export async function cloudSave(
 	id: string,
 	key: string,
 	payload: string,
-	options: { state?: string; schemaVersion?: number } = {}
-): Promise<{ seq: number; duplicate: boolean }> {
-	return api('POST', `/projects/${encodeURIComponent(id)}/ops`, {
-		key,
-		payload,
-		schemaVersion: options.schemaVersion ?? 1,
-		snapshotState: options.state
-	});
+	options: { state?: string; schemaVersion?: number; baseSeq?: number } = {}
+): Promise<{ seq: number; duplicate: boolean; cloudSeq: number }> {
+	try {
+		return await api('POST', `/projects/${encodeURIComponent(id)}/ops`, {
+			key,
+			payload,
+			schemaVersion: options.schemaVersion ?? 1,
+			snapshotState: options.state,
+			baseSeq: options.baseSeq
+		});
+	} catch (e) {
+		const err = e as Error & { status?: number; body?: { cloudSeq?: number } };
+		if (err.status === 409) throw new StaleBaseError(err.body?.cloudSeq ?? 0);
+		throw e;
+	}
 }
 
 export async function cloudRename(id: string, title: string): Promise<void> {

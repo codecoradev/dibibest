@@ -80,6 +80,10 @@ pub enum StoreError {
     /// A snapshot that is ahead of the log, or not newer than the latest one.
     #[error("snapshot refused: {0}")]
     SnapshotRefused(&'static str),
+    /// Optimistic concurrency (#157): the caller wrote on an old base. The current head is the
+    /// cloud seq the client must re-read before writing again.
+    #[error("stale base; the project is at {cloud_seq}")]
+    StaleBase { cloud_seq: u64 },
     /// The write queue is full. Retryable: nothing was written.
     #[error("store is busy")]
     Busy,
