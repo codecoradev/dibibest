@@ -22,12 +22,14 @@ const REVALIDATE: &str = "no-cache";
 
 /// Paths the server answers itself (now or in a later stage); the app never stands in for them.
 fn is_reserved(path: &str) -> bool {
-    ["/v1", "/auth", "/mcp", "/.well-known"].iter().any(|p| {
-        path == *p
-            || path
-                .strip_prefix(p)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    ["/v1", "/auth", "/mcp", "/projects", "/.well-known"]
+        .iter()
+        .any(|p| {
+            path == *p
+                || path
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 pub async fn serve(State(state): State<AppState>, uri: Uri) -> Response {

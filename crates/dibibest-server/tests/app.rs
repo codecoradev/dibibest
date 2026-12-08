@@ -7,6 +7,15 @@ use dibibest_store::{OpInput, SqliteStore, Store, StoreError};
 use std::sync::Arc;
 
 #[tokio::test]
+async fn a_project_route_is_never_served_as_the_app() {
+    let fx = fixture();
+    let a = app(&fx);
+    let (status, _) = text(get(&a, "/projects").await).await;
+    // sign-in is off in the plain fixture, so the API answers 401 — not the SPA's 200
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn healthz_says_the_process_is_up() {
     let fx = fixture();
     let (status, body) = text(get(&app(&fx), "/healthz").await).await;
