@@ -273,14 +273,34 @@ class Workspace {
 	async openProject(id: string) {
 		if (this.saveState === 'unsaved') await this.saveNow();
 		if (this.storage === 'cloud' && this.cloudAvailable) {
-			const content = await cloudOpen(id).catch(() => null);
-			if (!content) return;
+			const content = await cloudOpen(id).catch((e: Error) => {
+				this.error = `opening the cloud project failed: ${e.message}`;
+				return null;
+			});
+			if (!content) return this.#fallbackAfterCloudFailure(id);
 			// resolved state = snapshot + every op's payload, replayed; the web writes one
 			// full-state op per save, so the newest state wins
 			const ops = content.ops ?? [];
 			const last = [...ops].reverse().find((o) => unpackState(o.payload) !== null);
-			const state = (last && unpackState(last.payload)) ?? (content.snapshot ? unpackState(content.snapshot.state) : null);
-			if (!state) return;
+			const state =
+				(last && unpackState(last.payload)) ??
+				(content.snapshot ? unpackState(content.snapshot.state) : null);
+			if (!state) {
+				// an empty project (created, first save failed): fall into a live edit session
+				// instead of a dead workspace — the next save creates the first op
+				this.storage = 'cloud';
+				this.projectId = content.id;
+				const summary = this.projects.find((p) => p.id === content.id);
+				this.projectName = summary?.name ?? content.id;
+				this.format = 'dbml';
+				this.text = BLANK;
+				this.erd = sanitizeErd(null);
+				this.hidden = new Set();
+				this.focus = null;
+				await this.analyze(false);
+				this.saveState = 'saved';
+				return;
+			}
 			this.storage = 'cloud';
 			this.projectId = content.id;
 			const summary = this.projects.find((p) => p.id === content.id);
@@ -309,6 +329,23 @@ class Workspace {
 		await this.analyze(false);
 		this.saveState = 'saved';
 		await this.saveNow(); // remembers it as the last project
+	}
+
+	/**
+	 * A cloud project that cannot be opened (fetch failed, deleted elsewhere): keep the user
+	 * working — a fresh local session on the same name instead of a dead screen.
+	 */
+	async #fallbackAfterCloudFailure(id: string) {
+		this.storage = 'local';
+		this.projectId = newId();
+		this.projectName = this.projects.find((p) => p.id === id)?.name ?? id;
+		this.format = 'dbml';
+		this.text = BLANK;
+		this.erd = sanitizeErd(null);
+		this.hidden = new Set();
+		this.focus = null;
+		await this.analyze(false);
+		await this.saveNow();
 	}
 
 	async newProject(name = 'Untitled', format = 'dbml', text = BLANK, erd: ErdDoc | null = null) {

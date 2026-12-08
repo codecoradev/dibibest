@@ -652,7 +652,15 @@ async fn a_modern_refusal_logs_its_reason() {
                     "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "1999-01-01"}}}))
         .await;
     assert!(status >= 400, "expected a refusal, got {status}");
-    let lines = lines_about_mcp(&buf);
+    // poll briefly: the log write can land just after the response resolves under load
+    let mut lines: Vec<String> = Vec::new();
+    for _ in 0..50 {
+        lines = lines_about_mcp(&buf);
+        if !lines.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].contains(&format!("status={status}")),
