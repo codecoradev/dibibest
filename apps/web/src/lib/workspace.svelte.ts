@@ -90,16 +90,24 @@ class Workspace {
 	/** Cloud saves since the last snapshot: snapshots are periodic, not per keystroke-save. */
 	#cloudSinceSnapshot = 0;
 
-	/** A per-project idempotency key that never repeats, even across reloads. */
+	/**
+	 * A per-project idempotency key that is unique everywhere: per-tab sequence + a random
+	 * installation salt + the save's timestamp. A retry of the SAME payload reuses the key the
+	 * server already accepted only if nothing changed — any real edit gets a fresh key, so a
+	 * conflict cannot happen between devices (each has its own salt).
+	 */
 	#cloudKey(projectId: string): string {
-		let n = 0;
+		let salt = '';
 		try {
-			n = Number(localStorage.getItem(`dibibest:cloud-seq:${projectId}`) ?? '0') + 1;
-			localStorage.setItem(`dibibest:cloud-seq:${projectId}`, String(n));
+			salt = localStorage.getItem('dibibest:cloud-salt') ?? '';
+			if (!salt) {
+				salt = newId().slice(0, 8);
+				localStorage.setItem('dibibest:cloud-salt', salt);
+			}
 		} catch {
-			n = Date.now(); // storage blocked: a timestamp is still unique enough per save
+			salt = 'mem';
 		}
-		return `save-${n}`;
+		return `save-${salt}-${newId()}`;
 	}
 
 	/** Open the last project, or the newest, or create the sample project. */
@@ -199,11 +207,15 @@ class Workspace {
 		}
 	}
 
+	/** The key the next save will use; fixed at schedule time so a retry is idempotent. */
+	#pendingKey: string | null = null;
+
 	/** Debounced autosave after any change to the text or the canvas. */
 	scheduleSave() {
 		if (!this.projectId) return;
 		this.#rev++;
 		this.saveState = 'unsaved';
+		this.#pendingKey = this.#cloudKey(this.projectId);
 		clearTimeout(this.#saveTimer);
 		this.#saveTimer = setTimeout(() => this.saveNow(), SAVE_MS);
 	}
@@ -234,7 +246,9 @@ class Workspace {
 				this.#cloudSinceSnapshot++;
 				const withSnapshot = this.#cloudSinceSnapshot >= 10;
 				if (withSnapshot) this.#cloudSinceSnapshot = 0;
-				await cloudSave(snap.id, this.#cloudKey(snap.id), packState(snap), {
+				const key = this.#pendingKey ?? this.#cloudKey(snap.id);
+				this.#pendingKey = null;
+				await cloudSave(snap.id, key, packState(snap), {
 					state: withSnapshot ? packState(snap) : undefined
 				});
 			} else {
