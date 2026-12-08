@@ -213,7 +213,7 @@ pub fn ownership_the_creator_is_listed_and_nothing_leaks_across_owners<S: Store>
     s.create_project("a", 1).unwrap();
     s.append("local", "a", op("k1", "u", "p")).unwrap();
     s.append("local", "a", op("k2", "u", "p")).unwrap();
-    assert_eq!(s.owner_of("a").unwrap(), "local");
+    assert!(s.owner_is("local", "a"));
     let mine = s.projects_of("local").unwrap();
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].id, "a");
@@ -250,7 +250,7 @@ pub fn delete_removes_the_log_and_the_snapshots_and_then_the_project_is_unknown<
     s.save_snapshot("local", "a", 1, "state", 1).unwrap();
     s.delete_project("local", "a").unwrap();
     assert_eq!(s.latest_seq("local", "a"), Err(StoreError::NotFound));
-    assert_eq!(s.owner_of("a"), Err(StoreError::NotFound));
+    assert!(!s.owner_is("local", "a"));
     assert_eq!(s.latest_snapshot("local", "a"), Err(StoreError::NotFound));
     assert!(!s.owner_is("local", "a"));
     assert!(!s.owner_is("someone-else", "a"));

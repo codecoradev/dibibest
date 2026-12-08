@@ -886,21 +886,6 @@ impl Store for SqliteStore {
         })
     }
 
-    fn owner_of(&self, project: &str) -> Result<String> {
-        // `project` is the id of the caller's OWN project here: the trait method is for the
-        // server's local paths, which pass projects owned by `local` only (the pair (owner, id)
-        // is the key, so the id alone is ambiguous by design)
-        let owner: Option<String> = self.read(|c| {
-            c.query_row(
-                "SELECT owner FROM projects WHERE owner = 'local' AND id = ?1",
-                [project],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-        })?;
-        owner.ok_or(StoreError::NotFound)
-    }
-
     fn owner_is(&self, owner: &str, project: &str) -> bool {
         self.read(|c| {
             c.query_row(

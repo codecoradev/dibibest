@@ -52,9 +52,6 @@ impl Store for Tmp {
     fn projects_of(&self, o: &str) -> Result<Vec<dibibest_store::ProjectSummary>> {
         self.store.projects_of(o)
     }
-    fn owner_of(&self, p: &str) -> Result<String> {
-        self.store.owner_of(p)
-    }
 }
 
 fn make() -> Tmp {

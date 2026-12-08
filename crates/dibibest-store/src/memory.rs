@@ -184,17 +184,6 @@ impl Store for MemoryStore {
         Ok(rows)
     }
 
-    fn owner_of(&self, project: &str) -> Result<String> {
-        // the id alone is ambiguous by design; the callers of this trait method are the server's
-        // own local paths, which pass projects owned by `local` only
-        let projects = self.projects.lock().unwrap();
-        let mut found = projects
-            .iter()
-            .filter(|(k, _)| k.id == project)
-            .map(|(k, _p)| k.owner.clone());
-        found.next().ok_or(StoreError::NotFound)
-    }
-
     fn owner_is(&self, owner: &str, project: &str) -> bool {
         self.projects.lock().unwrap().contains_key(&ProjectKey {
             owner: owner.to_string(),

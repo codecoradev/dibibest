@@ -123,8 +123,6 @@ pub trait Store: Send + Sync {
     fn delete_project(&self, owner: &str, project: &str) -> Result<()>;
     /// The projects of one owner, oldest first.
     fn projects_of(&self, owner: &str) -> Result<Vec<ProjectSummary>>;
-    /// Who owns `project`; `NotFound` for an unknown project.
-    fn owner_of(&self, project: &str) -> Result<String>;
     /// True when `owner` may read and write `project`: it exists and is theirs.
     fn owner_is(&self, owner: &str, project: &str) -> bool;
 }
