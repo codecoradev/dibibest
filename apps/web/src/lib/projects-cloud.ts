@@ -108,8 +108,12 @@ export async function cloudSave(
 			baseSeq: options.baseSeq
 		});
 	} catch (e) {
-		const err = e as Error & { status?: number; body?: { cloudSeq?: number } };
-		if (err.status === 409) throw new StaleBaseError(err.body?.cloudSeq ?? 0);
+		const err = e as Error & { status?: number; body?: { error?: string; cloudSeq?: number } };
+		// ONLY the stale-base 409 is a concurrency conflict; the other 409s (key conflict,
+		// snapshot refused, duplicate id) are different errors with their own messages
+		if (err.status === 409 && err.body?.error === 'stale-base') {
+			throw new StaleBaseError(err.body.cloudSeq ?? 0);
+		}
 		throw e;
 	}
 }

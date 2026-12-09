@@ -278,8 +278,15 @@ class Workspace {
 			} else {
 				await saveProject(snap);
 			}
-		} catch {
-			if (snap.id === this.projectId) this.saveState = 'error';
+		} catch (e) {
+			if (snap.id !== this.projectId) return;
+			if (e instanceof StaleBaseError) {
+				// the server moved on: stop autosave, offer both versions — never overwrite
+				this.conflict = { cloudSeq: e.cloudSeq };
+				this.saveState = 'conflict';
+				return;
+			}
+			this.saveState = 'error';
 			return;
 		}
 		if (snap.id === this.projectId) {
