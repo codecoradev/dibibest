@@ -204,6 +204,12 @@ enum Work {
         project: String,
         op: OpInput,
     },
+    AppendChecked {
+        owner: String,
+        project: String,
+        base_seq: u64,
+        op: OpInput,
+    },
     Snapshot {
         owner: String,
         project: String,
@@ -714,6 +720,59 @@ fn execute(conn: &Connection, work: Work) -> Result<Reply> {
                 duplicate: false,
             }))
         }
+        Work::AppendChecked {
+            owner,
+            project,
+            base_seq,
+            op,
+        } => {
+            // one serialized writer step: head check, key dedupe and the append cannot interleave
+            let head = project_seq(conn, &owner, &project)?;
+            let old: Option<(i64, String, String)> = conn
+                .query_row(
+                    "SELECT seq, actor, payload FROM ops WHERE owner = ?1 AND id = ?2 AND idempotency_key = ?3",
+                    params![owner, project, op.key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(map_err)?;
+            if let Some((old_seq, actor, payload)) = old {
+                // a retry is answered with the original seq whatever the base: the op is durable
+                if actor != op.actor {
+                    return Err(StoreError::KeyConflict("the key belongs to another actor"));
+                }
+                if payload != op.payload {
+                    return Err(StoreError::KeyConflict(
+                        "the key was used for other content",
+                    ));
+                }
+                return Ok(Reply::Appended(Appended {
+                    seq: old_seq as u64,
+                    duplicate: true,
+                }));
+            }
+            if to_i64(base_seq) != to_i64(head) {
+                return Err(StoreError::StaleBase {
+                    cloud_seq: head as u64,
+                });
+            }
+            let next = head + 1;
+            conn.execute(
+                "INSERT INTO ops (owner, id, seq, idempotency_key, actor, payload, schema_version, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![owner, project, to_i64(next), op.key, op.actor, op.payload, op.schema_version, now_ms()],
+            )
+            .map_err(map_err)?;
+            conn.execute(
+                "UPDATE projects SET seq = ?3 WHERE owner = ?1 AND id = ?2",
+                params![owner, project, to_i64(next)],
+            )
+            .map_err(map_err)?;
+            Ok(Reply::Appended(Appended {
+                seq: next,
+                duplicate: false,
+            }))
+        }
         Work::Snapshot {
             owner,
             project,
@@ -810,6 +869,24 @@ impl Store for SqliteStore {
         match self.submit(Work::Append {
             owner: owner.to_string(),
             project: project.to_string(),
+            op,
+        })? {
+            Reply::Appended(a) => Ok(a),
+            _ => unreachable!("an append answers with its number"),
+        }
+    }
+
+    fn append_checked(
+        &self,
+        owner: &str,
+        project: &str,
+        base_seq: u64,
+        op: OpInput,
+    ) -> Result<Appended> {
+        match self.submit(Work::AppendChecked {
+            owner: owner.to_string(),
+            project: project.to_string(),
+            base_seq,
             op,
         })? {
             Reply::Appended(a) => Ok(a),

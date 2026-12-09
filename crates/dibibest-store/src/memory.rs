@@ -111,6 +111,49 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    fn append_checked(
+        &self,
+        owner: &str,
+        project: &str,
+        base_seq: u64,
+        op: OpInput,
+    ) -> Result<Appended> {
+        self.with(owner, project, |p| {
+            // dedupe first: a retry of a durable op is answered with its original seq
+            if let Some(old) = p.ops.iter().find(|o| o.key == op.key) {
+                if old.actor != op.actor {
+                    return Err(StoreError::KeyConflict("the key belongs to another actor"));
+                }
+                if old.payload != op.payload {
+                    return Err(StoreError::KeyConflict(
+                        "the key was used for other content",
+                    ));
+                }
+                return Ok(Appended {
+                    seq: old.seq,
+                    duplicate: true,
+                });
+            }
+            let head = p.ops.len() as u64;
+            if base_seq != head {
+                return Err(StoreError::StaleBase { cloud_seq: head });
+            }
+            let seq = head + 1;
+            p.ops.push(StoredOp {
+                seq,
+                key: op.key,
+                actor: op.actor,
+                payload: op.payload,
+                schema_version: op.schema_version,
+                created_at_ms: now_ms(),
+            });
+            Ok(Appended {
+                seq,
+                duplicate: false,
+            })
+        })
+    }
+
     fn append(&self, owner: &str, project: &str, op: OpInput) -> Result<Appended> {
         self.with(owner, project, |p| {
             if let Some(old) = p.ops.iter().find(|o| o.key == op.key) {

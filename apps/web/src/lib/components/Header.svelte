@@ -25,12 +25,13 @@
 		{ kind: 'png', theme: 'light', label: 'Image (PNG, light)' },
 		{ kind: 'svg', theme: 'dark', label: 'Image (SVG)' }
 	] as const;
-	const SAVE_LABEL = { saved: 'Saved locally', saving: 'Saving…', unsaved: 'Unsaved changes', error: 'Not saved' };
+	const SAVE_LABEL = { saved: 'Saved locally', saving: 'Saving…', unsaved: 'Unsaved changes', error: 'Not saved', conflict: 'Server version changed' };
 
 	let showFidelity = $state(false);
 	let showExport = $state(false);
 	let showProjects = $state(false);
 	let projectsEl = $state<HTMLElement>();
+	let importError = $state<string | null>(null);
 	let exportEl = $state<HTMLElement>();
 	let chipEl = $state<HTMLElement>();
 	let fidelityEl = $state<HTMLElement>();
@@ -198,6 +199,26 @@
 					{#if ws.migrating}
 						<div class="menu-label">copying local projects…</div>
 					{/if}
+					{#if ws.storage === 'cloud' && !ws.migrating}
+						<button
+							role="menuitem"
+							onclick={async () => {
+								const err = await ws.importLocalToCloud();
+								if (err) importError = err;
+							}}>⇪ Copy local projects to the server (new copies)</button
+						>
+						{#if importError}<div class="menu-label danger">{importError}</div>{/if}
+					{/if}
+					{#if ws.saveState === 'conflict'}
+						<div class="sep" role="separator"></div>
+						<div class="menu-label danger">the server version changed while you edited</div>
+						<button role="menuitem" onclick={() => ws.resolveConflict('server')}>
+							⤓ Open the server version (keep mine as a copy)
+						</button>
+						<button role="menuitem" onclick={() => ws.resolveConflict('mine')}>
+							⤒ Keep my version (saved as a new project)
+						</button>
+					{/if}
 				</div>
 			{/if}
 		</div>
@@ -210,7 +231,16 @@
 			onchange={importChosen}
 		/>
 	</div>
-	<span class="save" class:warn={ws.saveState === 'error' || !ws.persistent} class:busy={ws.saveState === 'saving' || ws.saveState === 'unsaved'} title={ws.persistent ? SAVE_LABEL[ws.saveState] : 'Browser storage is unavailable: projects last for this session only'}>
+	<span
+		class="save"
+		class:warn={ws.saveState === 'error' || ws.saveState === 'conflict' || !ws.persistent}
+		class:busy={ws.saveState === 'saving' || ws.saveState === 'unsaved'}
+		title={ws.saveState === 'conflict'
+			? 'The server version changed while you were editing — pick a version in the project menu'
+			: ws.persistent
+				? SAVE_LABEL[ws.saveState]
+				: 'Browser storage is unavailable: projects last for this session only'}
+	>
 		<span class="dot" aria-hidden="true"></span><span class="save-text">{ws.persistent ? SAVE_LABEL[ws.saveState] : 'Session only'}</span>
 	</span>
 	<div class="modes">

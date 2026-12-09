@@ -61,6 +61,10 @@ fn store_error(status_unavailable: StoreError) -> Response {
             StatusCode::NOT_FOUND,
             json!({ "error": "project not found" }),
         ),
+        StoreError::StaleBase { cloud_seq } => json_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "stale-base", "cloudSeq": cloud_seq }),
+        ),
         StoreError::AlreadyExists => json_response(
             StatusCode::CONFLICT,
             json!({ "error": "a project with this id already exists" }),
@@ -246,6 +250,10 @@ struct OpBody {
     snapshot_seq: Option<u64>,
     #[serde(rename = "snapshotState")]
     snapshot_state: Option<String>,
+    /// Optimistic concurrency (#157): the seq the client last read or wrote. Present and stale
+    /// → 409 with the current seq; absent → the MCP-style unconditional append.
+    #[serde(rename = "baseSeq")]
+    base_seq: Option<u64>,
 }
 
 /// `POST /projects/:id/ops` — append one op. The actor is the signed-in identity.
@@ -272,13 +280,20 @@ async fn append_op(
     };
     let snap_seq = body.snapshot_seq;
     let snap_state = body.snapshot_state;
+    let base_seq = body.base_seq;
     let appended = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
         let (user, id) = (user2, id2);
         if !store.owner_is(&user, &id) {
             // a foreign project is 404, never a leak
             return Err(StoreError::NotFound);
         }
-        let a = store.append(&user, &id, input)?;
+        // optimistic concurrency (#157): check + append in ONE serialized step (a race between
+        // two writers with the same base cannot both pass). A durable retry (same key) is
+        // answered with its original seq whatever the base. No baseSeq = unconditional append.
+        let a = match base_seq {
+            Some(base) => store.append_checked(&user, &id, base, input)?,
+            None => store.append(&user, &id, input)?,
+        };
         // snapshot at the appended op's seq when only the state is given (the web's
         // save-and-snapshot in one call); an explicit `snapshotSeq` wins. A duplicate
         // op gets no snapshot: one already exists at that seq, and a retry must succeed.
@@ -293,7 +308,11 @@ async fn append_op(
     match appended {
         Ok(a) => json_response(
             StatusCode::OK,
-            json!({ "seq": a.seq, "duplicate": a.duplicate }),
+            json!({ "seq": a.seq, "duplicate": a.duplicate, "cloudSeq": a.seq }),
+        ),
+        Err(StoreError::StaleBase { cloud_seq }) => json_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "stale-base", "cloudSeq": cloud_seq }),
         ),
         Err(e) => store_error(e),
     }
