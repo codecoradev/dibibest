@@ -167,6 +167,10 @@ class Workspace {
 			if (!auth.user) return auth.signIn();
 			if (!this.cloudAvailable) return;
 		}
+		if (this.saveState === 'conflict') {
+			this.error = 'resolve the server-version conflict first (project menu)';
+			return;
+		}
 		if (this.saveState === 'unsaved' || this.saveState === 'error') await this.saveNow();
 		this.storage = which;
 		this.cloudBaseSeq = null;
@@ -302,7 +306,14 @@ class Workspace {
 	}
 
 	async openProject(id: string) {
-		if (this.saveState === 'unsaved' || this.saveState === 'conflict') await this.saveNow();
+		if (this.saveState === 'conflict') {
+			// #156: a conflict means the last save was refused — re-saving now would just 409
+			// again and then this navigation would drop the edits. The user resolves first
+			// (the banner offers both versions); the current state stays in the editor.
+			this.error = 'resolve the server-version conflict first (project menu)';
+			return;
+		}
+		if (this.saveState === 'unsaved') await this.saveNow();
 		if (this.storage === 'cloud' && this.cloudAvailable) {
 			const content = await cloudOpen(id).catch((e: Error) => {
 				this.error = `opening the cloud project failed: ${e.message}`;
@@ -382,6 +393,8 @@ class Workspace {
 			updatedAt: Date.now()
 		};
 		if (pick === 'mine') {
+			// the local copy IS where the user stays: no openProject (that would load the cloud
+			// or a stale local id), just refresh the list from local storage
 			this.conflict = null;
 			this.storage = 'local';
 			this.cloudBaseSeq = null;
@@ -389,9 +402,7 @@ class Workspace {
 			this.projectName = snap.name;
 			await saveProject(snap);
 			this.saveState = 'saved';
-			this.projectId = id;
-			await this.openProject(id);
-			this.projectId = snap.id;
+			await this.refreshProjects();
 			return;
 		}
 		// 'server': the local state is kept as a copy first, then the head is reloaded.
@@ -422,7 +433,11 @@ class Workspace {
 	}
 
 	async newProject(name = 'Untitled', format = 'dbml', text = BLANK, erd: ErdDoc | null = null) {
-		if (this.saveState === 'unsaved' || this.saveState === 'conflict') await this.saveNow();
+		if (this.saveState === 'conflict') {
+			this.error = 'resolve the server-version conflict first (project menu)';
+			return;
+		}
+		if (this.saveState === 'unsaved') await this.saveNow();
 		this.projectId = newId();
 		this.cloudBaseSeq = null;
 		this.conflict = null;
