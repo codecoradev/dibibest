@@ -129,6 +129,18 @@ impl ClientQueue {
 
     fn push_control(&self, frame: Arc<str>) {
         let mut s = self.lock();
+        // control frames are bounded too (#160 review): when the client does not read and the
+        // queue is at the caps, drop the oldest half and mark for a resync — one authoritative
+        // frame replaces the pile, instead of the queue growing without limit.
+        while s.frames.len() >= self.max_frames || s.bytes + frame.len() > self.max_bytes {
+            let drop_n = (s.frames.len() / 2).max(1);
+            for _ in 0..drop_n {
+                if let Some((dropped, _)) = s.frames.pop_front() {
+                    s.bytes = s.bytes.saturating_sub(dropped.len());
+                }
+            }
+            s.needs_resync = true;
+        }
         s.bytes += frame.len();
         s.frames.push_back((frame, true));
         drop(s);
@@ -778,6 +790,17 @@ impl Room {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn control_frames_are_bounded_and_mark_a_resync() {
+        use super::*;
+        let q = ClientQueue::new(8, 1 << 20);
+        for i in 0..64 {
+            q.push_control_public(Arc::from(format!("rejection-{i}").as_str()));
+        }
+        let s = q.lock();
+        assert!(s.frames.len() <= 8, "the queue must not grow past the cap");
+        assert!(s.needs_resync, "the client is marked for a resync");
+    }
     use super::*;
 
     fn f(n: usize) -> Arc<str> {
