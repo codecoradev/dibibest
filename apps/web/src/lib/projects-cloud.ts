@@ -76,13 +76,23 @@ export async function cloudCreate(id: string, title: string, schemaVersion = 1):
 	await api('POST', '/projects', { id, title, schemaVersion });
 }
 
-/** The whole project content: the snapshot (if any) plus the ops after it. */
-export async function cloudOpen(id: string, after?: number, limit?: number): Promise<CloudProjectContent> {
+/** One page of the project content (the server caps the ops per answer). */
+export async function cloudOpenPage(id: string, after?: number, limit?: number): Promise<CloudProjectContent> {
 	const q = new URLSearchParams();
 	if (after !== undefined) q.set('after', String(after));
 	if (limit !== undefined) q.set('limit', String(limit));
 	const qs = q.toString();
 	return api<CloudProjectContent>('GET', `/projects/${encodeURIComponent(id)}${qs ? `?${qs}` : ''}`);
+}
+
+/** The whole project content: pages through every op after the snapshot, in order. */
+export async function cloudOpen(id: string): Promise<CloudProjectContent> {
+	let page = await cloudOpenPage(id);
+	while (page.ops.at(-1) && (page as { hasMore?: boolean }).hasMore) {
+		const next = await cloudOpenPage(id, page.ops.at(-1)!.seq);
+		page = { ...next, ops: [...page.ops, ...next.ops] };
+	}
+	return page;
 }
 
 /** One save = one op (idempotent by `key`); with `state`, also a snapshot at the appended seq. */

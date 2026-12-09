@@ -124,7 +124,7 @@ async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 /// The open page: the ops after `after`, at most `limit` (capped).
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct PageQuery {
     after: Option<u64>,
     limit: Option<usize>,
@@ -198,28 +198,35 @@ async fn open(
             json!({ "error": "sign in to use projects" }),
         );
     };
-    if !state.store.owner_is(&user, &id) {
-        // a foreign project is 404, never a leak
-        return json_response(
-            StatusCode::NOT_FOUND,
-            json!({ "error": "project not found" }),
-        );
-    }
-    let snapshot = match state.store.latest_snapshot(&user, &id) {
-        Ok(s) => s,
-        Err(e) => return store_error(e),
-    };
-    let after = page
-        .after
-        .or_else(|| snapshot.as_ref().map(|s| s.seq))
-        .unwrap_or(0);
-    let limit = page.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT);
-    let ops = match state.store.ops_after(&user, &id, after, limit) {
-        Ok(o) => o,
-        Err(e) => return store_error(e),
-    };
-    let latest_seq = match state.store.latest_seq(&user, &id) {
-        Ok(s) => s,
+    // store calls block on the writer thread: keep them off the async workers — one blocking
+    // job for the whole read, so a page is one hop to the writer
+    let store = Arc::clone(&state.store) as Arc<dyn Store>;
+    let user2 = user.clone();
+    let id2 = id.clone();
+    let page2 = page.clone();
+    let opened = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        let (user, id) = (user2, id2);
+        if !store.owner_is(&user, &id) {
+            // a foreign project is 404, never a leak
+            return Err(StoreError::NotFound);
+        }
+        let snapshot = store.latest_snapshot(&user, &id)?;
+        let after = page2
+            .after
+            .or_else(|| snapshot.as_ref().map(|s| s.seq))
+            .unwrap_or(0);
+        let limit = page2
+            .limit
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .min(MAX_PAGE_LIMIT);
+        let ops = store.ops_after(&user, &id, after, limit)?;
+        let latest_seq = store.latest_seq(&user, &id)?;
+        Ok((snapshot, after, limit, ops, latest_seq))
+    })
+    .await
+    .unwrap_or_else(|_| Err(StoreError::Io("the store worker stopped".into())));
+    let (snapshot, after, limit, ops, latest_seq) = match opened {
+        Ok(v) => v,
         Err(e) => return store_error(e),
     };
     json_response(

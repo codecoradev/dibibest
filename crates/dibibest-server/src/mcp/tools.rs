@@ -114,7 +114,7 @@ pub fn definitions() -> Value {
                 "properties": {
                     "id": { "type": "string", "description": "The project id, as `list_projects` returned it" },
                     "after": { "type": "number", "description": "Ops with a sequence number above this (default: the snapshot's seq)" },
-                    "limit": { "type": "number", "description": "At most this many ops (default 200, cap 500)" },
+                    "limit": { "type": "number", "description": "Ops per page while walking back to `seq` (default 200, cap 500); the answer carries `hasMore` when the log continues past it" },
                     "seq": { "type": "number", "description": "Read the state at this op number instead of the head (version history)" }
                 },
                 "required": ["id"]
@@ -470,12 +470,44 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
         .and_then(Value::as_u64)
         .map(|l| l.min(500) as usize)
         .unwrap_or(200);
-    let ops = match store.ops_after(identity, id, after, limit) {
-        Ok(o) => o,
-        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
-    };
+    // page through the window to `at` (like the REST state route): a long window must not be
+    // truncated, or a replay would produce the wrong state. `limit` is the PAGE size here, not
+    // a cap on the answer; the result carries `hasMore` so the caller knows it can continue.
+    let mut ops: Vec<Value> = Vec::new();
+    let mut cursor = after;
+    let mut has_more = false;
+    loop {
+        let page = match store.ops_after(identity, id, cursor, limit) {
+            Ok(o) => o,
+            Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+        };
+        if page.is_empty() {
+            break;
+        }
+        cursor = page.last().map(|o| o.seq).unwrap_or(cursor);
+        ops.extend(page.into_iter().map(|o| {
+            json!({
+                "seq": o.seq, "key": o.key, "actor": o.actor,
+                "payload": o.payload, "schemaVersion": o.schema_version,
+            })
+        }));
+        if cursor >= at {
+            break;
+        }
+        has_more = true;
+        // a very long window is not loaded in one call: 50 pages (25k ops) is the cap, the
+        // caller continues with `after` = the last seq it got
+        if ops.len() >= limit * 50 {
+            break;
+        }
+    }
+    // the log continues past the last page when the head is still ahead of it
+    let has_more = has_more && cursor < head;
     // cut at the requested seq so a replay yields the state AT it, not the head
-    let ops: Vec<_> = ops.into_iter().filter(|o| o.seq <= at).collect();
+    let ops: Vec<_> = ops
+        .into_iter()
+        .filter(|o| o["seq"].as_u64().is_some_and(|s| s <= at))
+        .collect();
     let mut text = format!("project {id} at seq {at} of {head} ops");
     if let Some(s) = &snapshot {
         text.push_str(&format!(
@@ -491,7 +523,8 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
             "id": id,
             "seq": at,
             "snapshot": snapshot.map(|s| json!({ "seq": s.seq, "state": s.state, "schemaVersion": s.schema_version })),
-            "ops": ops.iter().map(|o| json!({ "seq": o.seq, "key": o.key, "actor": o.actor, "payload": o.payload, "schemaVersion": o.schema_version })).collect::<Vec<_>>(),
+            "ops": ops,
+            "hasMore": has_more,
         },
         "isError": false
     })
