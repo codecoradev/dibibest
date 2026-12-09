@@ -39,6 +39,7 @@
 		versionError = null;
 		const list = await ws.listVersions();
 		if (list === null) versionError = 'version history is on cloud projects only';
+		else showVersions = true;
 	}
 
 	async function restore(seq: number) {

@@ -468,6 +468,8 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
         Ok(o) => o,
         Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
     };
+    // cut at the requested seq so a replay yields the state AT it, not the head
+    let ops: Vec<_> = ops.into_iter().filter(|o| o.seq <= at).collect();
     let mut text = format!("project {id} at seq {at} of {head} ops");
     if let Some(s) = &snapshot {
         text.push_str(&format!(

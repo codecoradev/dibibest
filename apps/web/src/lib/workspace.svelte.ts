@@ -421,7 +421,10 @@ class Workspace {
 			(content.snapshot ? unpackState(content.snapshot.state) : null);
 		if (!state) return;
 		this.projectId = content.id;
-		this.cloudBaseSeq = content.seq;
+		// the next save appends at the HEAD (the historical seq is only what we displayed):
+		// restoring must not send a stale base — the restore op itself lands at the new head
+		const head = content.head ?? seq;
+		this.cloudBaseSeq = head;
 		this.conflict = null;
 		this.format = state.format;
 		this.text = state.text;
