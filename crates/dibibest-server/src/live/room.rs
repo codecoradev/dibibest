@@ -526,11 +526,7 @@ impl Room {
     }
 
     fn remember(&mut self, seq: u64, key: String, actor: String, op: Op) {
-        let bytes: usize = op
-            .to_changes()
-            .iter()
-            .map(|(_, _, ins)| ins.len())
-            .sum();
+        let bytes: usize = op.to_changes().iter().map(|(_, _, ins)| ins.len()).sum();
         self.keys.insert(key.clone(), seq);
         self.window.push_back(WindowOp {
             seq,

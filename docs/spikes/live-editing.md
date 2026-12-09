@@ -125,7 +125,13 @@ alive). That is the gap the `UpgradeSlot` work in `src/lib.rs` is for; I did not
 
 ## What was awkward or surprising — re-checked at promotion
 
-Status after #160: the stubbed auth → **removed** (real identity); lazy creation → **removed** (rooms open only for owned projects); the key index ignoring the sender → **kept** (the room answers a known key with its original seq whatever the actor — see the review note); UTF-16 surrogate checks → **still missing**; one change in flight → **kept** (the client rewire, #161, must address it). The rest stands as written.
+Status of the four that mattered (full list below as written):
+- resync orphaning an in-flight submit → **still open** (the client must re-send after a resync; #161 owns it)
+- the room's key index ignoring the sender → **now safe**: the room answers a known key with its original seq; the store also keys ops per (owner, id) since schema v3
+- presence limits counted by frames only → **still open** (queued for #161's client work)
+- the gate parsing inside the room task → **still open** (measured cheap in the spike; revisit under load)
+
+## What was awkward or surprising
 
 - **The store's idempotency does not fit a server that rebases.** `Store::append` dedupes on (key, same actor, **same payload**). A
   retried submit is rebased again, over more ops, and so produces a *different* payload, and the store answers `KeyConflict`. The room
