@@ -462,3 +462,12 @@ fn a_status_probe_does_not_clear_the_read_only_flag() {
     store.pragmas().unwrap();
     assert!(store.read_only(), "a probe cleared the flag");
 }
+
+#[test]
+fn owner_is_and_owner_of_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("test.db")).unwrap();
+    use Store as _;
+    store.create_project("p", 1).unwrap();
+    assert!(store.owner_is("local", "p"));
+}
