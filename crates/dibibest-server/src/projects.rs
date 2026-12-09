@@ -408,11 +408,23 @@ async fn state_at(
         // the newest snapshot at or before seq
         let base = store.latest_snapshot_at(&user, &id, seq)?;
         let after = base.as_ref().map_or(0, |s| s.seq);
-        // the window is bounded: from the base snapshot to the requested seq, at the same page
-        // cap as `open` — a request for an early seq never pulls the whole log into memory
-        let limit = ((seq - after) as usize).min(MAX_PAGE_LIMIT).max(1);
-        let ops = store.ops_after(&user, &id, after, limit)?;
-        // cut at seq: drop ops beyond it
+        // page through the window from the base snapshot to the requested seq in page-sized
+        // chunks, so a long window never pulls the whole log at once and the caller always gets
+        // the COMPLETE state at seq (no truncation the client would have to detect)
+        let mut ops: Vec<dibibest_store::StoredOp> = Vec::new();
+        let mut cursor = after;
+        while cursor < seq {
+            let limit = MAX_PAGE_LIMIT;
+            let page = store.ops_after(&user, &id, cursor, limit)?;
+            if page.is_empty() {
+                break;
+            }
+            cursor = page
+                .last()
+                .map(|o| o.seq)
+                .ok_or(StoreError::Io("an empty ops page".into()))?;
+            ops.extend(page);
+        }
         let ops: Vec<_> = ops.into_iter().filter(|o| o.seq <= seq).collect();
         Ok((head, seq, base, ops))
     })
