@@ -288,6 +288,8 @@ struct WindowOp {
 struct Room {
     owner: String,
     project: String,
+    /// The format the project's text is in (the gate parses agent changes in it).
+    format: String,
     store: Arc<SqliteStore>,
     cfg: RoomConfig,
     text: Vec<u16>,
@@ -478,6 +480,7 @@ impl Room {
         let mut room = Room {
             owner: owner.clone(),
             project: project.clone(),
+            format: "dbml".to_string(),
             store: store.clone(),
             cfg,
             text: Vec::new(),
@@ -488,6 +491,14 @@ impl Room {
             next_conn: 1,
             stats: Stats::default(),
         };
+        // the format comes from the newest snapshot's payload (packState writes it); dbml default
+        if let Ok(Some(snap)) = store.latest_snapshot(&owner, &project) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&snap.state) {
+                if let Some(f) = v.get("format").and_then(serde_json::Value::as_str) {
+                    room.format = f.to_string();
+                }
+            }
+        }
         loop {
             let ops = store.ops_after(&room.owner, &project, room.seq, 1000)?;
             if ops.is_empty() {
@@ -727,7 +738,9 @@ impl Room {
         let new_text = op
             .apply(&self.text)
             .map_err(|e| reject(RejectCode::Internal, e.to_string(), self.seq))?;
-        if let Err(r) = gate(actor, new_text.len(), || from_utf16(&new_text)) {
+        if let Err(r) = gate(actor, new_text.len(), &self.format, || {
+            from_utf16(&new_text)
+        }) {
             return Err(reject(RejectCode::Refused, r.message, self.seq));
         }
         let payload = serde_json::to_string(&Payload {

@@ -1000,7 +1000,7 @@ async fn the_gate_refuses_an_agent_change_that_does_not_parse_and_lets_a_person_
     assert_eq!(err.code, RejectCode::Refused);
     println!("gate refusal message: {}", err.message);
     assert!(
-        err.message.contains("DBML"),
+        err.message.contains("dbml"),
         "names what failed: {}",
         err.message
     );
@@ -1095,7 +1095,7 @@ async fn the_rest_like_route_goes_through_the_same_gate() {
     assert_eq!(r.status(), 422);
     let v = body(r).await;
     assert_eq!(v["code"], "refused");
-    assert!(v["message"].as_str().unwrap().contains("DBML"));
+    assert!(v["message"].as_str().unwrap().contains("dbml"));
     // The person on the socket saw the first change live, with the agent named.
     human.until("agent op", |c| c.version == 1).await;
     assert!(human.text().starts_with("Table t"));

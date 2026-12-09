@@ -45,19 +45,25 @@ pub struct Refusal {
 
 /// Decides whether `actor` may leave the project with the text `text()` gives, which has `units` UTF-16 units.
 /// The text is only built when the actor's kind needs to read it: a person's edit is never parsed here.
-pub fn gate(actor: &Actor, units: usize, text: impl FnOnce() -> String) -> Result<(), Refusal> {
+pub fn gate(
+    actor: &Actor,
+    units: usize,
+    format: &str,
+    text: impl FnOnce() -> String,
+) -> Result<(), Refusal> {
     if units > MAX_TEXT_UNITS {
         return Err(Refusal {
             message: format!("the text would be {units} units, the limit is {MAX_TEXT_UNITS}"),
         });
     }
     match actor.kind {
+        // the editor keeps working mid-edit whatever the format
         ActorKind::Human => Ok(()),
         ActorKind::Agent => default_registry()
-            .parse(&text(), &FormatId::new("dbml"))
+            .parse(&text(), &FormatId::new(format))
             .map(|_| ())
             .map_err(|e| Refusal {
-                message: format!("the result is not valid DBML: {e}"),
+                message: format!("the result is not valid {format}: {e}"),
             }),
     }
 }

@@ -90,7 +90,22 @@ async fn verify_agent_token(
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
     };
     match state.auth.verifier.verify(token, &opts).await {
-        Ok(claims) => Ok(claims.sub),
+        Ok(claims) => {
+            // a token that declares scopes must carry a write-ish one; tokens with no scope
+            // claim (the beta default) are accepted for now (#89 defines the real scopes)
+            if let Some(scope) = claims.scope.as_deref() {
+                let granted = scope.split(' ').collect::<Vec<_>>();
+                if !granted.iter().any(|s| {
+                    matches!(
+                        *s,
+                        "write" | "projects:write" | "live:write" | "openid" | "mcp:use"
+                    )
+                }) {
+                    return Err(format!("the token's scopes ({scope}) do not allow editing"));
+                }
+            }
+            Ok(claims.sub)
+        }
         Err(TokenError::Invalid(why)) => Err(format!("token refused: {why}")),
         Err(TokenError::Unavailable(_)) => Err("the signing keys cannot be fetched".into()),
     }
