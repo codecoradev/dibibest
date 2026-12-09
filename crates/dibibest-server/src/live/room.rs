@@ -19,6 +19,9 @@ const SCHEMA_VERSION: u32 = 1;
 pub struct RoomConfig {
     /// Ops the room keeps in memory to rebase and replay over. Older ones are in the store but not served.
     pub window: usize,
+    /// Bytes of kept op payloads before the oldest are evicted (a kept op holds its inserted
+    /// text, so a window of large replacements reaches gigabytes if only op-counted).
+    pub window_bytes: usize,
     /// Frames a client's queue holds before it is given a resync instead.
     pub queue_frames: usize,
     /// Bytes a client's queue holds before the same.
@@ -29,6 +32,7 @@ impl Default for RoomConfig {
     fn default() -> Self {
         Self {
             window: 4096,
+            window_bytes: 64 << 20,
             queue_frames: 1024,
             queue_bytes: 4 << 20,
         }
@@ -295,6 +299,7 @@ struct Room {
     text: Vec<u16>,
     seq: u64,
     window: VecDeque<WindowOp>,
+    window_bytes: usize,
     keys: HashMap<String, u64>,
     clients: HashMap<u64, Client>,
     next_conn: u64,
@@ -483,6 +488,7 @@ impl Room {
             format: "dbml".to_string(),
             store: store.clone(),
             cfg,
+            window_bytes: 0,
             text: Vec::new(),
             seq: 0,
             window: VecDeque::new(),
@@ -520,17 +526,33 @@ impl Room {
     }
 
     fn remember(&mut self, seq: u64, key: String, actor: String, op: Op) {
+        let bytes: usize = op
+            .to_changes()
+            .iter()
+            .map(|(_, _, ins)| ins.len())
+            .sum();
         self.keys.insert(key.clone(), seq);
         self.window.push_back(WindowOp {
             seq,
-            key,
+            key: key.clone(),
             actor,
             base_len: op.base_len(),
             op,
         });
-        while self.window.len() > self.cfg.window {
-            if let Some(old) = self.window.pop_front() {
-                self.keys.remove(&old.key);
+        self.window_bytes += bytes;
+        while self.window.len() > self.cfg.window || self.window_bytes > self.cfg.window_bytes {
+            match self.window.pop_front() {
+                Some(old) => {
+                    self.keys.remove(&old.key);
+                    self.window_bytes = self.window_bytes.saturating_sub(
+                        old.op
+                            .to_changes()
+                            .iter()
+                            .map(|(_, _, ins)| ins.len())
+                            .sum(),
+                    );
+                }
+                None => break,
             }
         }
     }

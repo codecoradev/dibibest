@@ -116,14 +116,16 @@ Rebase cost did not show up: 484 of 600 changes were rebased over up to 13 ops a
 
 **Memory** (release, RSS from `ps`): 2000 empty rooms cost 12.2 MB, **about 6 KB per room** (task, channel, maps; not the text). One
 room with a 10 KB text and a window of 1000 ops costs about 1 MB more, **about 1 KB per op kept** in the window (the retain/delete/insert
-form, the key, the actor). The default window is 4096 ops, so a busy room is a few MB. The spike has no idle eviction, so every room ever
+form, the key, the actor). The default window is 4096 ops, so a busy room is a few MB — but a kept op holds its inserted text, so a window of large agent replacements reaches gigabytes (about 2 GB at 4096 ops, up to about 8 GiB at the 1 MiB message limit): **bound the window by bytes too, not only by op count**. The spike has no idle eviction, so every room ever
 opened stays.
 
 **Shutdown with an open socket:** `serve_until` returned after about 100 µs, with the connection still open: the upgraded session
 is a detached task and nothing tracks it (the client's socket was still open 2 s later, and the task keeps the room and the store
 alive). That is the gap the `UpgradeSlot` work in `src/lib.rs` is for; I did not touch the connection loop. (`UpgradeSlot` was merged afterwards, in #116: a real WebSocket handler runs its task through `slot.spawn(|shutdown| ...)` so that the task keeps its place under the caps, is told when the server shuts down, and is aborted after the grace period. The spike's handler predates it and does not use it, so the spike still shows the gap, and the branch has not been rebased onto it.)
 
-## What was awkward or surprising
+## What was awkward or surprising — re-checked at promotion
+
+Status after #160: the stubbed auth → **removed** (real identity); lazy creation → **removed** (rooms open only for owned projects); the key index ignoring the sender → **kept** (the room answers a known key with its original seq whatever the actor — see the review note); UTF-16 surrogate checks → **still missing**; one change in flight → **kept** (the client rewire, #161, must address it). The rest stands as written.
 
 - **The store's idempotency does not fit a server that rebases.** `Store::append` dedupes on (key, same actor, **same payload**). A
   retried submit is rebased again, over more ops, and so produces a *different* payload, and the store answers `KeyConflict`. The room
@@ -160,6 +162,7 @@ alive). That is the gap the `UpgradeSlot` work in `src/lib.rs` is for; I did not
 - The rate limiter runs in front of the WebSocket upgrade, so every (re)connect is one request against the per-IP budget. A fleet of
   tabs behind one NAT reconnecting after a deploy would hit it. Not tested.
 - `axum` 0.8.9 pulls `tungstenite` 0.29, so the dev-dependency is `tokio-tungstenite = "0.29"` (0.26 would mean two copies).
+
 
 ## Worth keeping / not
 
