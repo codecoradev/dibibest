@@ -58,6 +58,9 @@ impl Store for Tmp {
     fn owner_is(&self, o: &str, p: &str) -> bool {
         self.store.owner_is(o, p)
     }
+    fn snapshots_of(&self, o: &str, p: &str) -> Result<Vec<Snapshot>> {
+        self.store.snapshots_of(o, p)
+    }
     fn projects_of(&self, o: &str) -> Result<Vec<dibibest_store::ProjectSummary>> {
         self.store.projects_of(o)
     }

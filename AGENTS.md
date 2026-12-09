@@ -53,6 +53,11 @@ docs/                  # ROADMAP, ARCHITECTURE
   PRs triaged by maintainers; breaking bumps (e.g. sqlparser major) require
   a hand-migration PR that supersedes the bot's.
 
+## Versioning
+
+SemVer per release; the bump is decided when the release branch is cut and recorded in its PR.
+What counts as MAJOR/MINOR/PATCH (and how 0.x betas are labelled): [docs/VERSIONING.md](docs/VERSIONING.md).
+
 ## Language
 
 Git/GitHub artifacts (commits, PRs, issues, code comments) in English.

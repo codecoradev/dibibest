@@ -32,6 +32,20 @@
 	let showProjects = $state(false);
 	let projectsEl = $state<HTMLElement>();
 	let importError = $state<string | null>(null);
+	let showVersions = $state(false);
+	let versionError = $state<string | null>(null);
+
+	async function versions() {
+		versionError = null;
+		const list = await ws.listVersions();
+		if (list === null) versionError = 'version history is on cloud projects only';
+	}
+
+	async function restore(seq: number) {
+		versionError = null;
+		await ws.restoreVersion(seq);
+		showVersions = false;
+	}
 	let exportEl = $state<HTMLElement>();
 	let chipEl = $state<HTMLElement>();
 	let fidelityEl = $state<HTMLElement>();
@@ -208,6 +222,19 @@
 							}}>⇪ Copy local projects to the server (new copies)</button
 						>
 						{#if importError}<div class="menu-label danger">{importError}</div>{/if}
+					{/if}
+					{#if ws.storage === 'cloud'}
+						<button role="menuitem" onclick={versions}>🕘 Version history…</button>
+						{#if versionError}<div class="menu-label danger">{versionError}</div>{/if}
+						{#if showVersions}
+							<div class="menu-label">versions — restoring appends a new op</div>
+							{#each ws.versions ?? [] as v (v.seq)}
+								<button role="menuitem" onclick={() => restore(v.seq)}>
+									seq {v.seq}{#if v.kind === 'snapshot'}<span class="fmt">snapshot</span>{:else}<span class="fmt">head</span>{/if}
+								</button>
+							{/each}
+						{/if}
+						<div class="sep" role="separator"></div>
 					{/if}
 					{#if ws.saveState === 'conflict'}
 						<div class="sep" role="separator"></div>

@@ -275,4 +275,8 @@ impl Store for MemoryStore {
             id: project.to_string(),
         })
     }
+
+    fn snapshots_of(&self, owner: &str, project: &str) -> Result<Vec<Snapshot>> {
+        self.with(owner, project, |p| Ok(p.snapshots.clone()))
+    }
 }

@@ -118,6 +118,31 @@ export async function cloudSave(
 	}
 }
 
+export type CloudVersion = {
+	seq: number;
+	kind: 'snapshot' | 'head';
+	schemaVersion?: number;
+	createdAt?: number | null;
+};
+
+/** The version boundaries of a project: every snapshot plus the head. */
+export async function cloudVersions(id: string): Promise<CloudVersion[]> {
+	const r = await api<{ versions: CloudVersion[]; head: number }>(
+		'GET',
+		`/projects/${encodeURIComponent(id)}/versions`
+	);
+	return r.versions;
+}
+
+/** The resolved-state ingredients at `seq` (the head when omitted): snapshot + ops up to it. */
+export async function cloudStateAt(
+	id: string,
+	seq?: number
+): Promise<CloudProjectContent> {
+	const qs = seq === undefined ? '' : `?seq=${seq}`;
+	return api<CloudProjectContent>('GET', `/projects/${encodeURIComponent(id)}/state${qs}`);
+}
+
 export async function cloudRename(id: string, title: string): Promise<void> {
 	await api('PATCH', `/projects/${encodeURIComponent(id)}`, { title });
 }

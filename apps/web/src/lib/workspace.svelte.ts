@@ -20,7 +20,7 @@ import {
 	unpackState,
 	type ProjectSummary
 } from './projects';
-import { cloudCreate, cloudDelete, cloudList, cloudOpen, cloudRename, cloudSave, cloudStatus, StaleBaseError } from './projects-cloud';
+import { cloudCreate, cloudDelete, cloudList, cloudOpen, cloudRename, cloudSave, cloudStatus, cloudStateAt, cloudVersions, StaleBaseError, type CloudVersion } from './projects-cloud';
 import { auth } from './auth.svelte';
 
 export type Layout = 'text' | 'canvas' | 'explorer';
@@ -398,6 +398,40 @@ class Workspace {
 		await this.analyze(false);
 		this.saveState = 'saved';
 		await this.saveNow(); // remembers it as the last project
+	}
+
+	/** The version list of the open cloud project (null when not on the cloud side). */
+	versions = $state<CloudVersion[] | null>(null);
+
+	async listVersions(): Promise<CloudVersion[] | null> {
+		if (this.storage !== 'cloud' || !this.cloudAvailable || !this.projectId) return null;
+		this.versions = await cloudVersions(this.projectId).catch(() => null);
+		return this.versions;
+	}
+
+	/** Opens a past version read-only-ish: loads its state and lets the next save append it. */
+	async restoreVersion(seq: number) {
+		if (this.storage !== 'cloud' || !this.cloudAvailable || !this.projectId) return;
+		const content = await cloudStateAt(this.projectId, seq).catch(() => null);
+		if (!content) return;
+		const ops = content.ops ?? [];
+		const last = [...ops].reverse().find((o) => unpackState(o.payload) !== null);
+		const state =
+			(last && unpackState(last.payload)) ??
+			(content.snapshot ? unpackState(content.snapshot.state) : null);
+		if (!state) return;
+		this.projectId = content.id;
+		this.cloudBaseSeq = content.seq;
+		this.conflict = null;
+		this.format = state.format;
+		this.text = state.text;
+		this.erd = sanitizeErd(state.erd);
+		this.hidden = new Set();
+		this.focus = null;
+		await this.analyze(false);
+		// the restore is itself a save: appends a fresh op at the new head (reversible)
+		this.saveState = 'unsaved';
+		await this.saveNow();
 	}
 
 	/**

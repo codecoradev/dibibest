@@ -1022,6 +1022,25 @@ impl Store for SqliteStore {
         })
         .is_ok_and(|o| o.is_some())
     }
+
+    fn snapshots_of(&self, owner: &str, project: &str) -> Result<Vec<Snapshot>> {
+        self.latest_seq(owner, project)?; // NotFound for an unknown project
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT seq, state, schema_version, created_at_ms FROM snapshots
+                 WHERE owner = ?1 AND id = ?2 ORDER BY seq",
+            )?;
+            let rows = stmt.query_map(params![owner, project], |r| {
+                Ok(Snapshot {
+                    seq: r.get::<_, i64>(0)? as u64,
+                    state: r.get(1)?,
+                    schema_version: r.get::<_, i64>(2)? as u32,
+                    created_at_ms: r.get(3)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
 }
 
 #[cfg(test)]

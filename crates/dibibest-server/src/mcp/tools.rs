@@ -114,7 +114,8 @@ pub fn definitions() -> Value {
                 "properties": {
                     "id": { "type": "string", "description": "The project id, as `list_projects` returned it" },
                     "after": { "type": "number", "description": "Ops with a sequence number above this (default: the snapshot's seq)" },
-                    "limit": { "type": "number", "description": "At most this many ops (default 200, cap 500)" }
+                    "limit": { "type": "number", "description": "At most this many ops (default 200, cap 500)" },
+                    "seq": { "type": "number", "description": "Read the state at this op number instead of the head (version history)" }
                 },
                 "required": ["id"]
             },
@@ -433,10 +434,26 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
     if !store.owner_is(identity, id) {
         return tool_error("error[not-found]: no project with this id is yours");
     }
-    let after_default = match store.latest_snapshot(identity, id) {
-        Ok(s) => s.as_ref().map(|s| s.seq),
+    let head = match store.latest_seq(identity, id) {
+        Ok(s) => s,
         Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
     };
+    // version history (#158): an optional `seq` reads a past state (the newest snapshot at or
+    // before it + the ops up to it); without it, the head
+    let seq_want = args.get("seq").and_then(Value::as_u64);
+    if let Some(want) = seq_want {
+        if want > head {
+            return tool_error(format!(
+                "error[invalid-argument]: `seq` {want} is ahead of the log (the project is at {head})"
+            ));
+        }
+    }
+    let at = seq_want.unwrap_or(head);
+    let snapshot = match store.snapshots_of(identity, id) {
+        Ok(all) => all.into_iter().rev().find(|s| s.seq <= at),
+        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+    };
+    let after_default = snapshot.as_ref().map(|s| s.seq);
     let after = args
         .get("after")
         .and_then(Value::as_u64)
@@ -451,15 +468,7 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
         Ok(o) => o,
         Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
     };
-    let snapshot = match store.latest_snapshot(identity, id) {
-        Ok(s) => s,
-        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
-    };
-    let seq = match store.latest_seq(identity, id) {
-        Ok(s) => s,
-        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
-    };
-    let mut text = format!("project {id}: {seq} ops");
+    let mut text = format!("project {id} at seq {at} of {head} ops");
     if let Some(s) = &snapshot {
         text.push_str(&format!(
             ", snapshot at {} ({} bytes)",
@@ -472,7 +481,7 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
         "content": [{ "type": "text", "text": text }],
         "structuredContent": {
             "id": id,
-            "seq": seq,
+            "seq": at,
             "snapshot": snapshot.map(|s| json!({ "seq": s.seq, "state": s.state, "schemaVersion": s.schema_version })),
             "ops": ops.iter().map(|o| json!({ "seq": o.seq, "key": o.key, "actor": o.actor, "payload": o.payload, "schemaVersion": o.schema_version })).collect::<Vec<_>>(),
         },
