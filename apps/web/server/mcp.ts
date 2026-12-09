@@ -26,7 +26,7 @@ export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
 /** Request bodies (and so schema sources) above this are refused: keeps a call inside the CPU budget. */
 export const MAX_BODY_BYTES = 512 * 1024;
 const FORMATS = ['dbml', 'sql', 'sql:mysql', 'sql:sqlite', 'prisma', 'erdjson'];
-const VERSION = '0.2.0-beta.2';
+const VERSION = '0.2.0-beta.3';
 
 function issuerOf(env: Env): string | null {
 	const v = env.OIDC_ISSUER?.trim();
