@@ -52,12 +52,15 @@ impl Rooms {
         owner: &str,
         project: &str,
     ) -> Result<RoomHandle, dibibest_store::StoreError> {
-        let mut map = self.map.lock().await;
-        if let Some(h) = map.get(&(owner.to_string(), project.to_string())) {
+        let key = (owner.to_string(), project.to_string());
+        // check without holding the lock across the (slow) load
+        if let Some(h) = self.map.lock().await.get(&key) {
             return Ok(h.clone());
         }
+        // load OUTSIDE the mutex: one slow or large project must not block every other room
         let h = RoomHandle::open(store.clone(), owner, project, self.cfg.clone()).await?;
-        map.insert((owner.to_string(), project.to_string()), h.clone());
+        let mut map = self.map.lock().await;
+        map.entry(key).or_insert(h.clone());
         Ok(h)
     }
 
@@ -91,18 +94,17 @@ async fn verify_agent_token(
     };
     match state.auth.verifier.verify(token, &opts).await {
         Ok(claims) => {
-            // a token that declares scopes must carry a write-ish one; tokens with no scope
-            // claim (the beta default) are accepted for now (#89 defines the real scopes)
-            if let Some(scope) = claims.scope.as_deref() {
-                let granted = scope.split(' ').collect::<Vec<_>>();
-                if !granted.iter().any(|s| {
-                    matches!(
-                        *s,
-                        "write" | "projects:write" | "live:write" | "openid" | "mcp:use"
-                    )
-                }) {
-                    return Err(format!("the token's scopes ({scope}) do not allow editing"));
-                }
+            // a write needs a write scope — identity scopes (openid) or no scopes at all do
+            // not authorize edits on someone's project (#89 defines the final scope set)
+            let granted = claims.scope.as_deref().unwrap_or("");
+            let ok = granted
+                .split(' ')
+                .any(|s| matches!(s, "write" | "projects:write" | "live:write" | "mcp:use"));
+            if !ok {
+                return Err(format!(
+                    "the token's scopes ({}) do not allow editing",
+                    if granted.is_empty() { "none" } else { granted }
+                ));
             }
             Ok(claims.sub)
         }
