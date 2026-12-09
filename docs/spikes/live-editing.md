@@ -172,9 +172,14 @@ Keep:
 - The gate as one function with a closure for the text.
 - The test client: it is the executable spec of what the browser must do.
 
-Not worth keeping as is: the stubbed auth (actor in the query string / body); lazy project creation in `Room::load`; replay from 1 with no
-snapshot; the global `Rooms` map with one lock held while a room loads; `Rooms` that never evicts; `RoomHandle::submit`'s error type
-(`Rejection`) which should become the protocol's error; the per-op `String` for the gate.
+Not worth keeping as is — and what the promotion (#160) did about each:
+- the stubbed auth (actor in the query string / body) → **removed**: the real identity is the session cookie (people) or a verified bearer token (agents), ownership enforced;
+- lazy project creation in `Room::load` → **removed**: the room opens only for existing, owned projects;
+- replay from 1 with no snapshot → **kept, now mitigated**: the store snapshots periodically (#164's cadence) and the room replays from the newest snapshot;
+- the global `Rooms` map with one lock held while a room loads → **kept** (unchanged, small at beta scale);
+- `Rooms` that never evicts → **kept** (unchanged; eviction follows when projects leave memory);
+- `RoomHandle::submit`'s error type (`Rejection`) which should become the protocol's error → **kept** (tracked for the client rewire, #161);
+- the per-op `String` for the gate → **kept** (unchanged, small at beta scale).
 
 ## Wire types worth keeping (candidate `dibibest-protocol` crate)
 
