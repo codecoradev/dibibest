@@ -471,9 +471,11 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
         .map(|l| l.min(500) as usize)
         .unwrap_or(200);
     // page through the window to `at` (like the REST state route): a long window must not be
-    // truncated, or a replay would produce the wrong state
+    // truncated, or a replay would produce the wrong state. `limit` is the PAGE size here, not
+    // a cap on the answer; the result carries `hasMore` so the caller knows it can continue.
     let mut ops: Vec<Value> = Vec::new();
     let mut cursor = after;
+    let mut has_more = false;
     loop {
         let page = match store.ops_after(identity, id, cursor, limit) {
             Ok(o) => o,
@@ -489,9 +491,10 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
                 "payload": o.payload, "schemaVersion": o.schema_version,
             })
         }));
-        if cursor >= at || ops.len() >= limit * 4 {
+        if cursor >= at {
             break;
         }
+        has_more = true;
     }
     // cut at the requested seq so a replay yields the state AT it, not the head
     let ops: Vec<_> = ops
@@ -514,6 +517,7 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
             "seq": at,
             "snapshot": snapshot.map(|s| json!({ "seq": s.seq, "state": s.state, "schemaVersion": s.schema_version })),
             "ops": ops,
+            "hasMore": has_more,
         },
         "isError": false
     })
