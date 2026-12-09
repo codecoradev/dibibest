@@ -20,6 +20,7 @@ export type CloudOp = { seq: number; key: string; actor: string; payload: string
 export type CloudProjectContent = {
 	id: string;
 	seq: number;
+	head: number;
 	snapshot: CloudSnapshot | null;
 	ops: CloudOp[];
 };

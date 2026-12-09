@@ -412,7 +412,15 @@ class Workspace {
 	/** Opens a past version read-only-ish: loads its state and lets the next save append it. */
 	async restoreVersion(seq: number) {
 		if (this.storage !== 'cloud' || !this.cloudAvailable || !this.projectId) return;
-		const content = await cloudStateAt(this.projectId, seq).catch(() => null);
+		if (this.saveState === 'conflict') {
+			this.error = 'resolve the server-version conflict first (project menu)';
+			return;
+		}
+		if (this.saveState === 'unsaved') await this.saveNow();
+		const content = await cloudStateAt(this.projectId, seq).catch((e: Error) => {
+			this.error = `reading the version failed: ${e.message}`;
+			return null;
+		});
 		if (!content) return;
 		const ops = content.ops ?? [];
 		const last = [...ops].reverse().find((o) => unpackState(o.payload) !== null);
