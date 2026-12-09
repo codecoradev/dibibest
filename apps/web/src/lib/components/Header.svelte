@@ -25,7 +25,7 @@
 		{ kind: 'png', theme: 'light', label: 'Image (PNG, light)' },
 		{ kind: 'svg', theme: 'dark', label: 'Image (SVG)' }
 	] as const;
-	const SAVE_LABEL = { saved: 'Saved', saving: 'Saving…', unsaved: 'Unsaved changes', error: 'Not saved', conflict: 'Server version changed' };
+	const SAVE_LABEL = { saved: 'Saved locally', saving: 'Saving…', unsaved: 'Unsaved changes', error: 'Not saved', conflict: 'Server version changed' };
 
 	let showFidelity = $state(false);
 	let showExport = $state(false);

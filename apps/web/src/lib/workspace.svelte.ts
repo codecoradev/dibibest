@@ -272,13 +272,17 @@ class Workspace {
 				this.#cloudSinceSnapshot++;
 				const withSnapshot = this.#cloudSinceSnapshot >= 10;
 				if (withSnapshot) this.#cloudSinceSnapshot = 0;
+				// the key is kept until the response confirms: if the response is lost (or the
+				// snapshot step failed after the append) the retry reuses the SAME key, so the
+				// server answers duplicate: true with the original seq and the base advances —
+				// never a spurious conflict for the client's own write (#162 review)
 				const key = this.#pendingKey ?? this.#cloudKey(snap.id);
-				this.#pendingKey = null;
 				const saved = await cloudSave(snap.id, key, packState(snap), {
 					state: withSnapshot ? packState(snap) : undefined,
 					baseSeq: this.cloudBaseSeq ?? undefined
 				});
 				this.cloudBaseSeq = saved.cloudSeq;
+				this.#pendingKey = null;
 			} else {
 				await saveProject(snap);
 			}
