@@ -55,7 +55,7 @@
 			serverTables = null;
 			return;
 		}
-		void toErd(serverText, 'dbml').then((r) => {
+		void toErd(serverText, ws.format).then((r) => {
 			if (!r.ok) {
 				serverTables = null;
 				return;
