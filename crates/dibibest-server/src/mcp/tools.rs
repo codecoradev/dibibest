@@ -449,9 +449,15 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
         }
     }
     let at = seq_want.unwrap_or(head);
-    let snapshot = match store.snapshots_of(identity, id) {
-        Ok(all) => all.into_iter().rev().find(|s| s.seq <= at),
-        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+    let snapshot = match seq_want {
+        Some(_) => match store.latest_snapshot_at(identity, id, at) {
+            Ok(s) => s,
+            Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+        },
+        None => match store.latest_snapshot(identity, id) {
+            Ok(s) => s,
+            Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+        },
     };
     let after_default = snapshot.as_ref().map(|s| s.seq);
     let after = args

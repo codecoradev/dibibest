@@ -406,8 +406,7 @@ async fn state_at(
             ));
         }
         // the newest snapshot at or before seq
-        let snapshots = store.snapshots_of(&user, &id)?;
-        let base = snapshots.iter().rev().find(|s| s.seq <= seq).cloned();
+        let base = store.latest_snapshot_at(&user, &id, seq)?;
         let after = base.as_ref().map_or(0, |s| s.seq);
         let ops = store.ops_after(&user, &id, after, usize::MAX)?;
         // cut at seq: drop ops beyond it
