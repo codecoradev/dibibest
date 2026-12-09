@@ -132,14 +132,22 @@ impl ClientQueue {
         // control frames are bounded too (#160 review): when the client does not read and the
         // queue is at the caps, drop the oldest half and mark for a resync — one authoritative
         // frame replaces the pile, instead of the queue growing without limit.
-        while s.frames.len() >= self.max_frames || s.bytes + frame.len() > self.max_bytes {
-            let drop_n = (s.frames.len() / 2).max(1);
-            for _ in 0..drop_n {
-                if let Some((dropped, _)) = s.frames.pop_front() {
-                    s.bytes = s.bytes.saturating_sub(dropped.len());
-                }
-            }
+        if frame.len() > self.max_bytes {
+            // a control frame bigger than the whole queue: drop everything and mark for a
+            // resync — the client re-syncs instead of the actor spinning on an impossible push
+            s.frames.clear();
+            s.bytes = 0;
             s.needs_resync = true;
+        } else {
+            while s.frames.len() >= self.max_frames || s.bytes + frame.len() > self.max_bytes {
+                let drop_n = (s.frames.len() / 2).max(1);
+                for _ in 0..drop_n {
+                    if let Some((dropped, _)) = s.frames.pop_front() {
+                        s.bytes = s.bytes.saturating_sub(dropped.len());
+                    }
+                }
+                s.needs_resync = true;
+            }
         }
         s.bytes += frame.len();
         s.frames.push_back((frame, true));

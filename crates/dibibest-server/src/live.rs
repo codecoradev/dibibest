@@ -136,7 +136,28 @@ async fn connect(
     Extension(rooms): Extension<Arc<Rooms>>,
 ) -> Response {
     // #160: the spike's stub is replaced by the real identity — the session cookie (the same
-    // one the project REST routes read), and the room only opens for the owner of the project.
+    // one the project REST routes read, SameSite=Lax so a cross-site page cannot attach it),
+    // and the room only opens for the owner of the project. Defence in depth: an Origin header
+    // that is present must match the server's host (browsers do not apply CORS to WebSocket
+    // handshakes; this is the one check that closes that gap).
+    if let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let host = headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let origin_host = origin
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        if !origin_host.is_empty() && origin_host != host {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "cross-origin live editing is refused" }),
+            );
+        }
+    }
     let Some(user) = crate::projects::current_user_public(&state, &headers) else {
         return json_response(
             StatusCode::UNAUTHORIZED,
