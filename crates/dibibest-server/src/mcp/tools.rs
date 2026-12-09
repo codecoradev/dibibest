@@ -114,7 +114,7 @@ pub fn definitions() -> Value {
                 "properties": {
                     "id": { "type": "string", "description": "The project id, as `list_projects` returned it" },
                     "after": { "type": "number", "description": "Ops with a sequence number above this (default: the snapshot's seq)" },
-                    "limit": { "type": "number", "description": "At most this many ops (default 200, cap 500)" },
+                    "limit": { "type": "number", "description": "Ops per page while walking back to `seq` (default 200, cap 500); the answer carries `hasMore` when the log continues past it" },
                     "seq": { "type": "number", "description": "Read the state at this op number instead of the head (version history)" }
                 },
                 "required": ["id"]
@@ -495,7 +495,14 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
             break;
         }
         has_more = true;
+        // a very long window is not loaded in one call: 50 pages (25k ops) is the cap, the
+        // caller continues with `after` = the last seq it got
+        if ops.len() >= limit * 50 {
+            break;
+        }
     }
+    // the log continues past the last page when the head is still ahead of it
+    let has_more = has_more && cursor < head;
     // cut at the requested seq so a replay yields the state AT it, not the head
     let ops: Vec<_> = ops
         .into_iter()
