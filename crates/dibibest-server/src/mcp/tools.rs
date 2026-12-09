@@ -470,12 +470,34 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
         .and_then(Value::as_u64)
         .map(|l| l.min(500) as usize)
         .unwrap_or(200);
-    let ops = match store.ops_after(identity, id, after, limit) {
-        Ok(o) => o,
-        Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
-    };
+    // page through the window to `at` (like the REST state route): a long window must not be
+    // truncated, or a replay would produce the wrong state
+    let mut ops: Vec<Value> = Vec::new();
+    let mut cursor = after;
+    loop {
+        let page = match store.ops_after(identity, id, cursor, limit) {
+            Ok(o) => o,
+            Err(e) => return tool_error(format!("error[store-unavailable]: {e}")),
+        };
+        if page.is_empty() {
+            break;
+        }
+        cursor = page.last().map(|o| o.seq).unwrap_or(cursor);
+        ops.extend(page.into_iter().map(|o| {
+            json!({
+                "seq": o.seq, "key": o.key, "actor": o.actor,
+                "payload": o.payload, "schemaVersion": o.schema_version,
+            })
+        }));
+        if cursor >= at || ops.len() >= limit * 4 {
+            break;
+        }
+    }
     // cut at the requested seq so a replay yields the state AT it, not the head
-    let ops: Vec<_> = ops.into_iter().filter(|o| o.seq <= at).collect();
+    let ops: Vec<_> = ops
+        .into_iter()
+        .filter(|o| o["seq"].as_u64().is_some_and(|s| s <= at))
+        .collect();
     let mut text = format!("project {id} at seq {at} of {head} ops");
     if let Some(s) = &snapshot {
         text.push_str(&format!(
@@ -491,7 +513,7 @@ fn open_project(store: &dyn Store, identity: &str, args: &Value) -> Value {
             "id": id,
             "seq": at,
             "snapshot": snapshot.map(|s| json!({ "seq": s.seq, "state": s.state, "schemaVersion": s.schema_version })),
-            "ops": ops.iter().map(|o| json!({ "seq": o.seq, "key": o.key, "actor": o.actor, "payload": o.payload, "schemaVersion": o.schema_version })).collect::<Vec<_>>(),
+            "ops": ops,
         },
         "isError": false
     })
