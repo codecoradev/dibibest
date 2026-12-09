@@ -287,15 +287,13 @@ async fn append_op(
             // a foreign project is 404, never a leak
             return Err(StoreError::NotFound);
         }
-        // optimistic concurrency (#157): a client writing on an old base is refused with the
-        // current head; no baseSeq keeps the MCP-style unconditional append
-        if let Some(base) = base_seq {
-            let head = store.latest_seq(&user, &id)?;
-            if base != head {
-                return Err(StoreError::StaleBase { cloud_seq: head });
-            }
-        }
-        let a = store.append(&user, &id, input)?;
+        // optimistic concurrency (#157): check + append in ONE serialized step (a race between
+        // two writers with the same base cannot both pass). A durable retry (same key) is
+        // answered with its original seq whatever the base. No baseSeq = unconditional append.
+        let a = match base_seq {
+            Some(base) => store.append_checked(&user, &id, base, input)?,
+            None => store.append(&user, &id, input)?,
+        };
         // snapshot at the appended op's seq when only the state is given (the web's
         // save-and-snapshot in one call); an explicit `snapshotSeq` wins. A duplicate
         // op gets no snapshot: one already exists at that seq, and a retry must succeed.

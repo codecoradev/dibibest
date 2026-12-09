@@ -101,6 +101,20 @@ pub trait Store: Send + Sync {
     fn create_project(&self, id: &str, schema_version: u32) -> Result<()>;
     /// Adds an op at the end of the log of the caller's `project`. The returned number is final: the op is durable.
     fn append(&self, owner: &str, project: &str, op: OpInput) -> Result<Appended>;
+    /// Like [`Store::append`], but refuses (`StaleBase`) when the project's head is not exactly
+    /// `base_seq` — checked and appended in one serialized step, so two writers with the same
+    /// base cannot both pass. An op whose idempotency key is already present answers with its
+    /// original seq (`duplicate`) regardless of `base_seq`, so a retry never 409s.
+    fn append_checked(
+        &self,
+        owner: &str,
+        project: &str,
+        base_seq: u64,
+        op: OpInput,
+    ) -> Result<Appended> {
+        let _ = (owner, project, base_seq, op);
+        Err(StoreError::Io("append_checked is not implemented".into()))
+    }
     /// At most `limit` ops with a sequence number above `after`, in order.
     fn ops_after(
         &self,

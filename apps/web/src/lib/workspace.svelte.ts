@@ -20,7 +20,7 @@ import {
 	unpackState,
 	type ProjectSummary
 } from './projects';
-import { cloudCreate, cloudDelete, cloudList, cloudOpen, cloudRename, cloudSave, cloudStatus } from './projects-cloud';
+import { cloudCreate, cloudDelete, cloudList, cloudOpen, cloudRename, cloudSave, cloudStatus, StaleBaseError } from './projects-cloud';
 import { auth } from './auth.svelte';
 
 export type Layout = 'text' | 'canvas' | 'explorer';
@@ -247,18 +247,23 @@ class Workspace {
 		this.saveState = 'saving';
 		try {
 			if (this.storage === 'cloud' && this.cloudAvailable) {
-				// #156: never write a state we did not just read. No known base (a fresh local
-				// session) must not leak into an existing cloud project — the save stops and the
-				// user decides, instead of an overwrite.
-				if (this.cloudBaseSeq === null) {
+				// #156: never write over a cloud state we did not just read. A known base goes out
+				// with the op (409 on stale); a null base is allowed only for a BRAND-NEW id
+				// (created right here at head 0) — a null base on an existing cloud id means the
+				// state did not come from the cloud copy, so the save stops and the user decides.
+				const known = this.projects.some((p) => p.id === snap.id);
+				if (this.cloudBaseSeq === null && known) {
 					this.saveState = 'error';
 					this.conflict = null;
 					return;
 				}
-				// create on first save only when the id is genuinely new (never on the cloud's
-				// own list): a create for a taken id would be an error we do not want here
-				if (!this.projects.some((p) => p.id === snap.id)) {
+				// create on first save ONLY when the id is genuinely new (not on the cloud list);
+				// a fresh server project starts at head 0, so baseSeq becomes 0 — the guard above
+				// stays for projects opened from the list (their base must be the read seq)
+				const is_new = !this.projects.some((p) => p.id === snap.id);
+				if (is_new) {
 					await cloudCreate(snap.id, snap.name).catch(() => {});
+					if (this.cloudBaseSeq === null) this.cloudBaseSeq = 0;
 				}
 				this.#cloudSinceSnapshot++;
 				const withSnapshot = this.#cloudSinceSnapshot >= 10;
@@ -267,7 +272,7 @@ class Workspace {
 				this.#pendingKey = null;
 				const saved = await cloudSave(snap.id, key, packState(snap), {
 					state: withSnapshot ? packState(snap) : undefined,
-					baseSeq: this.cloudBaseSeq
+					baseSeq: this.cloudBaseSeq ?? undefined
 				});
 				this.cloudBaseSeq = saved.cloudSeq;
 			} else {
@@ -304,8 +309,10 @@ class Workspace {
 			const state = (last && unpackState(last.payload)) ?? (content.snapshot ? unpackState(content.snapshot.state) : null);
 			if (!state) {
 				// an empty project (created, first save failed): a live session, not a dead one —
-				// the next save creates the first op (baseSeq already set below)
+				// the base is the project's head so the next save appends cleanly
 				this.projectId = content.id;
+				this.cloudBaseSeq = content.seq;
+				this.conflict = null;
 				const summary = this.projects.find((p) => p.id === content.id);
 				this.projectName = summary?.name ?? content.id;
 				this.format = 'dbml';
@@ -375,12 +382,17 @@ class Workspace {
 			this.projectName = snap.name;
 			await saveProject(snap);
 			this.saveState = 'saved';
+			this.projectId = id;
 			await this.openProject(id);
+			this.projectId = snap.id;
 			return;
 		}
-		// 'server': the local state is kept as a copy first, then the head is reloaded
+		// 'server': the local state is kept as a copy first, then the head is reloaded.
+		// conflict is cleared BEFORE openProject — openProject re-saves when it sees
+		// 'conflict', which would append the local text on top of the server head.
 		await saveProject(snap);
 		this.conflict = null;
+		this.saveState = 'saved';
 		if (this.storage === 'cloud' && this.cloudAvailable && cloudSeq !== undefined) {
 			this.cloudBaseSeq = cloudSeq;
 		}
