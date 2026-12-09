@@ -188,7 +188,16 @@ async fn connect(
             serde_json::json!({ "error": "sign in to edit live" }),
         );
     };
-    if !state.store.owner_is(&user, &project) {
+    let store = Arc::clone(&state.store);
+    let user2 = user.clone();
+    let project2 = project.clone();
+    let owned = tokio::task::spawn_blocking(move || {
+        use dibibest_store::Store;
+        store.owner_is(&user2, &project2)
+    })
+    .await
+    .unwrap_or(false);
+    if !owned {
         // a foreign project is 404, never a leak
         return json_response(
             StatusCode::NOT_FOUND,
@@ -314,7 +323,16 @@ async fn agent_changes(
             }
         }
     };
-    if !state.store.owner_is(&identity, &project) {
+    let store = Arc::clone(&state.store);
+    let identity2 = identity.clone();
+    let project2 = project.clone();
+    let owned = tokio::task::spawn_blocking(move || {
+        use dibibest_store::Store;
+        store.owner_is(&identity2, &project2)
+    })
+    .await
+    .unwrap_or(false);
+    if !owned {
         return json_response(
             StatusCode::NOT_FOUND,
             serde_json::json!({ "error": "project not found" }),
