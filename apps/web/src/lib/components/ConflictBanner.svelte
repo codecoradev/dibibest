@@ -83,7 +83,14 @@
 		<div class="banner-actions">
 			<button onclick={keepMine}>Keep my version (new project)</button>
 			<button onclick={openServer}>Open the server version (keep mine as a copy)</button>
-			<button class:active={showCompare} onclick={() => { showCompare = !showCompare; if (showCompare && serverText === null && compareError === null) loadServerText(); }}>
+			<button
+				class:active={showCompare}
+				onclick={() => {
+					showCompare = !showCompare;
+					// every open re-reads the server head: the version may have moved since the
+					// banner appeared, and a failed read must be retryable
+					if (showCompare) loadServerText();
+				}}>
 				{showCompare ? 'Hide comparison' : 'Compare'}
 			</button>
 		</div>
