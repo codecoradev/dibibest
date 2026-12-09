@@ -275,4 +275,22 @@ impl Store for MemoryStore {
             id: project.to_string(),
         })
     }
+
+    fn snapshots_of(&self, owner: &str, project: &str) -> Result<Vec<Snapshot>> {
+        self.with(owner, project, |p| {
+            Ok(p.snapshots
+                .iter()
+                .map(|s| Snapshot {
+                    state: String::new(),
+                    ..s.clone()
+                })
+                .collect())
+        })
+    }
+
+    fn latest_snapshot_at(&self, owner: &str, project: &str, seq: u64) -> Result<Option<Snapshot>> {
+        self.with(owner, project, |p| {
+            Ok(p.snapshots.iter().rev().find(|s| s.seq <= seq).cloned())
+        })
+    }
 }

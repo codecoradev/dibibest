@@ -221,6 +221,89 @@ async fn a_project_is_created_listed_opened_and_owned() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
 
+    // version history (#158): snapshots are the boundaries, the head is a version
+    let head_of = |body: &serde_json::Value| body["head"].as_u64().unwrap_or(0);
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/projects/my-schema/ops",
+        Some(&cookie),
+        Some(
+            r#"{ "key": "k2", "payload": "{\"step\":2}", "snapshotState": "{\"step\":2}" }"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/projects/my-schema/ops",
+        Some(&cookie),
+        Some(r#"{ "key": "k3", "payload": "{\"step\":3}" }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
+    let _ = head_of(&body);
+    let (status, body) = json_request(
+        &app,
+        "GET",
+        "/projects/my-schema/versions",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let head = body["head"].as_u64().unwrap();
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let versions = body["versions"].as_array().unwrap();
+    // one snapshot (at the seq of op k2, where snapshotState was sent) + the head
+    assert_eq!(versions.len(), 2, "{body}");
+    assert_eq!(versions[0]["kind"], "snapshot");
+    assert_eq!(versions[0]["seq"], head - 1);
+    assert_eq!(versions[1]["kind"], "head");
+    assert_eq!(versions[1]["seq"], head);
+
+    // state at an early seq (before the snapshot): the op payload then, no snapshot boundary
+    let (status, body) = json_request(
+        &app,
+        "GET",
+        "/projects/my-schema/state?seq=1",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["seq"], 1);
+    assert_eq!(body["snapshot"], serde_json::Value::Null);
+    assert_eq!(body["ops"].as_array().unwrap().len(), 1);
+    assert_eq!(body["ops"][0]["payload"], "{}");
+
+    // state at the head: the snapshot + the op after it
+    let (status, body) = json_request(
+        &app,
+        "GET",
+        "/projects/my-schema/state",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body["seq"], head);
+    assert_eq!(body["snapshot"]["seq"], head - 1);
+    assert_eq!(body["ops"].as_array().unwrap().len(), 1);
+
+    // a seq ahead of the log is refused
+    let (status, body) = json_request(
+        &app,
+        "GET",
+        "/projects/my-schema/state?seq=99",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+
     // the owner deletes it, and the id is free again
     let (status, _) =
         json_request(&app, "DELETE", "/projects/my-schema", Some(&cookie), None).await;

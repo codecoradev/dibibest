@@ -28,6 +28,8 @@ pub fn routes() -> Router<AppState> {
         .route("/projects", get(list).post(create))
         .route("/projects/{id}", get(open).delete(delete).patch(rename))
         .route("/projects/{id}/ops", post(append_op))
+        .route("/projects/{id}/versions", get(versions))
+        .route("/projects/{id}/state", get(state_at))
 }
 
 /// Milliseconds since the Unix epoch (0 if the clock is before it).
@@ -316,6 +318,153 @@ async fn append_op(
         ),
         Err(e) => store_error(e),
     }
+}
+
+/// `GET /projects/:id/versions` — the version boundaries: every snapshot, plus the log head as
+/// the final version (the ops between two snapshots are one version window each).
+async fn versions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(user) = current_user(&state, &headers) else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "sign in to use projects" }),
+        );
+    };
+    let store = Arc::clone(&state.store) as Arc<dyn Store>;
+    let opened = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        if !store.owner_is(&user, &id) {
+            return Err(StoreError::NotFound);
+        }
+        let snapshots = store.snapshots_of(&user, &id)?;
+        let latest = store.latest_seq(&user, &id)?;
+        Ok((snapshots, latest))
+    })
+    .await
+    .unwrap_or_else(|_| Err(StoreError::Io("the store worker stopped".into())));
+    let (snapshots, latest) = match opened {
+        Ok(v) => v,
+        Err(e) => return store_error(e),
+    };
+    // the versions: one entry per snapshot (the state at that seq) plus the head (the state the
+    // replay from the last snapshot produces) — the client previews either by calling /state
+    let mut versions: Vec<serde_json::Value> = snapshots
+        .iter()
+        .map(|s| {
+            json!({
+                "seq": s.seq,
+                "kind": "snapshot",
+                "schemaVersion": s.schema_version,
+                "createdAt": s.created_at_ms,
+            })
+        })
+        .collect();
+    if latest > snapshots.last().map_or(0, |s| s.seq) {
+        versions.push(json!({
+            "seq": latest,
+            "kind": "head",
+            "createdAt": null,
+        }));
+    }
+    json_response(
+        StatusCode::OK,
+        json!({ "versions": versions, "head": latest }),
+    )
+}
+
+/// `GET /projects/:id/state?seq=N` — the resolved state at `N`: the latest snapshot ≤ N plus the
+/// ops up to N (replay is the caller's; this returns the same ingredients as `open`, cut at N).
+/// Without `seq`, the head.
+async fn state_at(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(page): Query<StateQuery>,
+) -> Response {
+    let Some(user) = current_user(&state, &headers) else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "sign in to use projects" }),
+        );
+    };
+    let store = Arc::clone(&state.store) as Arc<dyn Store>;
+    let user2 = user.clone();
+    let id2 = id.clone();
+    let seq_want = page.seq;
+    let resolved = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        let (user, id) = (user2, id2);
+        if !store.owner_is(&user, &id) {
+            return Err(StoreError::NotFound);
+        }
+        let head = store.latest_seq(&user, &id)?;
+        let seq = seq_want.unwrap_or(head);
+        if seq > head {
+            return Err(StoreError::SnapshotRefused(
+                "the requested seq is ahead of the log",
+            ));
+        }
+        // the newest snapshot at or before seq
+        let base = store.latest_snapshot_at(&user, &id, seq)?;
+        let after = base.as_ref().map_or(0, |s| s.seq);
+        // page through the window from the base snapshot to the requested seq in page-sized
+        // chunks, so a long window never pulls the whole log at once and the caller always gets
+        // the COMPLETE state at seq (no truncation the client would have to detect)
+        let mut ops: Vec<dibibest_store::StoredOp> = Vec::new();
+        let mut cursor = after;
+        while cursor < seq {
+            let limit = MAX_PAGE_LIMIT;
+            let page = store.ops_after(&user, &id, cursor, limit)?;
+            if page.is_empty() {
+                break;
+            }
+            cursor = page
+                .last()
+                .map(|o| o.seq)
+                .ok_or(StoreError::Io("an empty ops page".into()))?;
+            ops.extend(page);
+        }
+        let ops: Vec<_> = ops.into_iter().filter(|o| o.seq <= seq).collect();
+        Ok((head, seq, base, ops))
+    })
+    .await
+    .unwrap_or_else(|_| Err(StoreError::Io("the store worker stopped".into())));
+    match resolved {
+        Ok((head, seq, base, ops)) => json_response(
+            StatusCode::OK,
+            json!({
+                "id": id,
+                "head": head,
+                "seq": seq,
+                "snapshot": base.map(|s| json!({
+                    "seq": s.seq,
+                    "state": s.state,
+                    "schemaVersion": s.schema_version,
+                })),
+                "ops": ops.iter().map(|o| json!({
+                    "seq": o.seq,
+                    "key": o.key,
+                    "actor": o.actor,
+                    "payload": o.payload,
+                    "schemaVersion": o.schema_version,
+                })).collect::<Vec<_>>(),
+            }),
+        ),
+        Err(StoreError::NotFound) => json_response(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "project not found" }),
+        ),
+        Err(StoreError::SnapshotRefused(why)) => {
+            json_response(StatusCode::BAD_REQUEST, json!({ "error": why }))
+        }
+        Err(e) => store_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct StateQuery {
+    seq: Option<u64>,
 }
 
 #[derive(Deserialize)]
