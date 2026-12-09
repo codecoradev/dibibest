@@ -223,6 +223,10 @@ class Workspace {
 
 	/** The key the next save will use; fixed at schedule time so a retry is idempotent. */
 	#pendingKey: string | null = null;
+	/** True while a cloud save is in flight: a concurrent saveNow defers instead of racing (#162). */
+	#cloudInFlight = false;
+	/** A save arrived while one was in flight: run it again as soon as the flight lands. */
+	#cloudQueued = false;
 
 	/** Debounced autosave after any change to the text or the canvas. */
 	scheduleSave() {
@@ -237,6 +241,13 @@ class Workspace {
 	async saveNow() {
 		clearTimeout(this.#saveTimer);
 		if (!this.projectId) return;
+		// one cloud save at a time: two in-flight saves would both send the same baseSeq and the
+		// second would 409 against the first's own write (#162). A save that arrives mid-flight
+		// is queued and runs with the advanced base when the flight lands.
+		if (this.storage === 'cloud' && this.#cloudInFlight) {
+			this.#cloudQueued = true;
+			return;
+		}
 		// Snapshot BEFORE the await: the user may switch, rename or delete the
 		// project, or keep typing, while IndexedDB writes.
 		const snap = {
@@ -261,6 +272,7 @@ class Workspace {
 					this.conflict = null;
 					return;
 				}
+				this.#cloudInFlight = true;
 				// create on first save ONLY when the id is genuinely new (not on the cloud list);
 				// a fresh server project starts at head 0, so baseSeq becomes 0 — the guard above
 				// stays for projects opened from the list (their base must be the read seq)
@@ -286,7 +298,16 @@ class Workspace {
 			} else {
 				await saveProject(snap);
 			}
+			this.#cloudInFlight = false;
+			if (this.#cloudQueued) {
+				this.#cloudQueued = false;
+				if (this.projectId) {
+					await this.saveNow();
+					return;
+				}
+			}
 		} catch (e) {
+			this.#cloudInFlight = false;
 			if (snap.id !== this.projectId) return;
 			if (e instanceof StaleBaseError) {
 				// the server moved on: stop autosave, offer both versions — never overwrite
