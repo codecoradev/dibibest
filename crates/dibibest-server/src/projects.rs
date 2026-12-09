@@ -39,12 +39,16 @@ fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
+pub fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
     (status, Json(body)).into_response()
 }
 
 /// The signed-in identity from the session cookie: `Some(sub)` when sign-in is on and the cookie
 /// carries a live session. Project routes answer 401 without one; there is no anonymous storage.
+pub fn current_user_public(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    current_user(state, headers)
+}
+
 fn current_user(state: &AppState, headers: &HeaderMap) -> Option<String> {
     let oidc = state.auth.oidc.as_ref()?;
     let raw = headers
