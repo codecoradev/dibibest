@@ -189,7 +189,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dibibest-cli"
-version = "0.2.0-beta.2"
+version = "0.2.0-beta.4"
 dependencies = [
  "dibibest-core",
  "serde_json",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "dibibest-core"
-version = "0.2.0-beta.2"
+version = "0.2.0-beta.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "dibibest-mcp"
-version = "0.2.0-beta.2"
+version = "0.2.0-beta.4"
 dependencies = [
  "dibibest-core",
  "serde",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "dibibest-server"
-version = "0.2.0-beta.2"
+version = "0.2.0-beta.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "dibibest-store"
-version = "0.2.0-beta.2"
+version = "0.2.0-beta.4"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "dibibest-wasm"
-version = "0.2.0-beta.2"
+version = "0.2.0-beta.4"
 dependencies = [
  "dibibest-core",
  "serde",

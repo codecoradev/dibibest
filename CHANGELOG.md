@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-beta.4] - 2026-12-09
+
+### Added
+
+- **Live editing on the server (#160, first half of #88)**: a WebSocket room per project at
+  \`GET /v1/live/{project}?since_seq=N\` — the measured spike promoted to the real server.
+  Server-ordered text (the \`@codemirror/collab\` model, no CRDT): server-side rebase, idempotent
+  resubmits, reconnect replay, resync for clients too far behind, a gate that refuses agent
+  changes that do not parse. Identity is the real one — session cookie for people, verified
+  bearer token for agents — with ownership enforced (foreign project → 404) and an Origin check
+  on the upgrade.
+
 ## [0.2.0-beta.2] - 2026-12-08
 
 ### Added
