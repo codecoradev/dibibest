@@ -60,8 +60,15 @@ impl Rooms {
         // load OUTSIDE the mutex: one slow or large project must not block every other room
         let h = RoomHandle::open(store.clone(), owner, project, self.cfg.clone()).await?;
         let mut map = self.map.lock().await;
-        map.entry(key).or_insert(h.clone());
-        Ok(h)
+        // take the map's entry if another task loaded it while we were loading: returning ours
+        // would give the project a second actor with its own seq (breaking the order guarantee)
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => Ok(e.get().clone()),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(h.clone());
+                Ok(h)
+            }
+        }
     }
 
     pub async fn len(&self) -> usize {
