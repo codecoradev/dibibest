@@ -239,13 +239,7 @@
 					{/if}
 					{#if ws.saveState === 'conflict'}
 						<div class="sep" role="separator"></div>
-						<div class="menu-label danger">the server version changed while you edited</div>
-						<button role="menuitem" onclick={() => ws.resolveConflict('server')}>
-							⤓ Open the server version (keep mine as a copy)
-						</button>
-						<button role="menuitem" onclick={() => ws.resolveConflict('mine')}>
-							⤒ Keep my version (saved as a new project)
-						</button>
+						<div class="menu-label danger">the server version changed — resolve in the banner above</div>
 					{/if}
 				</div>
 			{/if}

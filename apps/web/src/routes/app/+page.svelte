@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import Header from '../../lib/components/Header.svelte';
+	import ConflictBanner from '../../lib/components/ConflictBanner.svelte';
 	import TextPane from '../../lib/components/TextPane.svelte';
 	import Canvas from '../../lib/components/Canvas.svelte';
 	import Sidebar from '../../lib/components/Sidebar.svelte';
@@ -68,6 +69,7 @@
 
 <div class="app">
 	<Header />
+	<ConflictBanner />
 	<div class="main" class:mobile>
 		{#if ws.layout === 'text'}
 			{#if !mobile || pane === 0}<TextPane editable />{/if}
