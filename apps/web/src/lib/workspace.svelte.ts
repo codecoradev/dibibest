@@ -20,7 +20,7 @@ import {
 	unpackState,
 	type ProjectSummary
 } from './projects';
-import { cloudCreate, cloudDelete, cloudList, cloudOpen, cloudRename, cloudSave, cloudStatus } from './projects-cloud';
+import { cloudCreate, cloudDelete, cloudList, cloudOpen, cloudRename, cloudSave, cloudStatus, StaleBaseError } from './projects-cloud';
 import { auth } from './auth.svelte';
 
 export type Layout = 'text' | 'canvas' | 'explorer';
@@ -53,7 +53,7 @@ const BLANK = `Table new_table {
 }
 `;
 
-export type SaveState = 'saved' | 'saving' | 'unsaved' | 'error';
+export type SaveState = 'saved' | 'saving' | 'unsaved' | 'error' | 'conflict';
 
 class Workspace {
 	layout = $state<Layout>('text');
@@ -77,6 +77,14 @@ class Workspace {
 	persistent = $state(true);
 	/** Where the open project lives: `local` (IndexedDB) or `cloud` (the server's store). */
 	storage = $state<'local' | 'cloud'>('local');
+	/**
+	 * The cloud seq the open project was last read/written at (#156): a save only goes out when
+	 * it matches the server's head — never an overwrite of an unknown state. `null` = the state
+	 * did not come from the cloud copy (fresh local session), so cloud saves are refused.
+	 */
+	cloudBaseSeq = $state<number | null>(null);
+	/** Set when the server refused a save for a stale base: pick a version in the menu. */
+	conflict = $state<{ cloudSeq: number } | null>(null);
 	/** Whether the server offers cloud storage at all (signed in + reachable). */
 	cloudAvailable = $state(false);
 	/** Set while copying the local projects to the cloud. */
@@ -159,15 +167,21 @@ class Workspace {
 			if (!auth.user) return auth.signIn();
 			if (!this.cloudAvailable) return;
 		}
+		if (this.saveState === 'conflict') {
+			this.error = 'resolve the server-version conflict first (project menu)';
+			return;
+		}
 		if (this.saveState === 'unsaved' || this.saveState === 'error') await this.saveNow();
-		const from = this.storage;
 		this.storage = which;
+		this.cloudBaseSeq = null;
+		this.conflict = null;
 		try {
 			localStorage.setItem('dibibest:storage', which);
 		} catch {
 			/* storage blocked: the choice lasts for the session */
 		}
-		if (from === 'local' && which === 'cloud') await this.#migrateLocalToCloud();
+		// #156: no automatic migration — copying local projects is an explicit menu action
+		// (importLocalToCloud, new ids) so a stale IndexedDB copy can never overwrite the cloud
 		this.projectId = null;
 		await this.refreshProjects();
 		const target = this.projects[0];
@@ -176,39 +190,43 @@ class Workspace {
 	}
 
 	/**
-	 * Copies the local projects to the cloud once. A project already on the cloud keeps its cloud
-	 * content (never replaced by a possibly-stale local copy); failures surface in the save state.
+	 * #156: an EXPLICIT copy of the local projects to the cloud, each under a NEW id
+	 * (`<id>-imported`) - never onto an existing cloud project's id, so a stale IndexedDB copy
+	 * can not replace cloud content. Returns the failed names, if any.
 	 */
-	async #migrateLocalToCloud() {
-		if (this.migrating) return;
+	async importLocalToCloud(): Promise<string | null> {
+		if (!this.cloudAvailable) return 'cloud storage is not available';
+		if (this.migrating) return null;
 		this.migrating = true;
 		this.saveState = 'saving';
-		let failed = false;
+		const failed: string[] = [];
 		try {
 			const local = await listProjects();
-			const cloud = await cloudList().catch(() => []);
-			const cloudIds = new Set(cloud.map((p) => p.id));
 			for (const s of local) {
-				if (cloudIds.has(s.id)) continue; // the cloud copy wins: never overwrite newer content
 				const p = await getProject(s.id);
 				if (!p) continue;
+				const newId0 = `${p.id}-imported`;
 				try {
-					await cloudCreate(p.id, p.name, 1);
-					await cloudSave(p.id, `migrate-${s.updatedAt}`, packState(p), { state: packState(p) });
+					await cloudCreate(newId0, `${p.name} (from this browser)`, 1);
+					await cloudSave(newId0, `migrate-${s.updatedAt}`, packState(p), { state: packState(p) });
 				} catch {
-					failed = true; // keep going: one broken project must not stop the rest
+					failed.push(p.name); // keep going: one broken project must not stop the rest
 				}
 			}
-		} catch {
-			failed = true;
+			await this.refreshProjects();
+			return failed.length ? `failed: ${failed.join(', ')}` : null;
 		} finally {
 			this.migrating = false;
-			this.saveState = failed ? 'error' : 'saved';
+			this.saveState = 'saved';
 		}
 	}
 
 	/** The key the next save will use; fixed at schedule time so a retry is idempotent. */
 	#pendingKey: string | null = null;
+	/** True while a cloud save is in flight: a concurrent saveNow defers instead of racing (#162). */
+	#cloudInFlight = false;
+	/** A save arrived while one was in flight: run it again as soon as the flight lands. */
+	#cloudQueued = false;
 
 	/** Debounced autosave after any change to the text or the canvas. */
 	scheduleSave() {
@@ -223,6 +241,13 @@ class Workspace {
 	async saveNow() {
 		clearTimeout(this.#saveTimer);
 		if (!this.projectId) return;
+		// one cloud save at a time: two in-flight saves would both send the same baseSeq and the
+		// second would 409 against the first's own write (#162). A save that arrives mid-flight
+		// is queued and runs with the advanced base when the flight lands.
+		if (this.storage === 'cloud' && this.#cloudInFlight) {
+			this.#cloudQueued = true;
+			return;
+		}
 		// Snapshot BEFORE the await: the user may switch, rename or delete the
 		// project, or keep typing, while IndexedDB writes.
 		const snap = {
@@ -237,25 +262,60 @@ class Workspace {
 		this.saveState = 'saving';
 		try {
 			if (this.storage === 'cloud' && this.cloudAvailable) {
-				// create on first save, then append: one op with the whole editable state and a
-				// monotonic idempotency key (two saves in one ms must never share a key);
-				// a snapshot every 10th save keeps loads fast without growing the store per save
-				if (!this.projects.some((p) => p.id === snap.id) && this.projectId === snap.id) {
+				// #156: never write over a cloud state we did not just read. A known base goes out
+				// with the op (409 on stale); a null base is allowed only for a BRAND-NEW id
+				// (created right here at head 0) — a null base on an existing cloud id means the
+				// state did not come from the cloud copy, so the save stops and the user decides.
+				const known = this.projects.some((p) => p.id === snap.id);
+				if (this.cloudBaseSeq === null && known) {
+					this.saveState = 'error';
+					this.conflict = null;
+					return;
+				}
+				this.#cloudInFlight = true;
+				// create on first save ONLY when the id is genuinely new (not on the cloud list);
+				// a fresh server project starts at head 0, so baseSeq becomes 0 — the guard above
+				// stays for projects opened from the list (their base must be the read seq)
+				const is_new = !this.projects.some((p) => p.id === snap.id);
+				if (is_new) {
 					await cloudCreate(snap.id, snap.name).catch(() => {});
+					if (this.cloudBaseSeq === null) this.cloudBaseSeq = 0;
 				}
 				this.#cloudSinceSnapshot++;
 				const withSnapshot = this.#cloudSinceSnapshot >= 10;
 				if (withSnapshot) this.#cloudSinceSnapshot = 0;
+				// the key is kept until the response confirms: if the response is lost (or the
+				// snapshot step failed after the append) the retry reuses the SAME key, so the
+				// server answers duplicate: true with the original seq and the base advances —
+				// never a spurious conflict for the client's own write (#162 review)
 				const key = this.#pendingKey ?? this.#cloudKey(snap.id);
-				this.#pendingKey = null;
-				await cloudSave(snap.id, key, packState(snap), {
-					state: withSnapshot ? packState(snap) : undefined
+				const saved = await cloudSave(snap.id, key, packState(snap), {
+					state: withSnapshot ? packState(snap) : undefined,
+					baseSeq: this.cloudBaseSeq ?? undefined
 				});
+				this.cloudBaseSeq = saved.cloudSeq;
+				this.#pendingKey = null;
 			} else {
 				await saveProject(snap);
 			}
-		} catch {
-			if (snap.id === this.projectId) this.saveState = 'error';
+			this.#cloudInFlight = false;
+			if (this.#cloudQueued) {
+				this.#cloudQueued = false;
+				if (this.projectId) {
+					await this.saveNow();
+					return;
+				}
+			}
+		} catch (e) {
+			this.#cloudInFlight = false;
+			if (snap.id !== this.projectId) return;
+			if (e instanceof StaleBaseError) {
+				// the server moved on: stop autosave, offer both versions — never overwrite
+				this.conflict = { cloudSeq: e.cloudSeq };
+				this.saveState = 'conflict';
+				return;
+			}
+			this.saveState = 'error';
 			return;
 		}
 		if (snap.id === this.projectId) {
@@ -271,6 +331,13 @@ class Workspace {
 	}
 
 	async openProject(id: string) {
+		if (this.saveState === 'conflict') {
+			// #156: a conflict means the last save was refused — re-saving now would just 409
+			// again and then this navigation would drop the edits. The user resolves first
+			// (the banner offers both versions); the current state stays in the editor.
+			this.error = 'resolve the server-version conflict first (project menu)';
+			return;
+		}
 		if (this.saveState === 'unsaved') await this.saveNow();
 		if (this.storage === 'cloud' && this.cloudAvailable) {
 			const content = await cloudOpen(id).catch((e: Error) => {
@@ -282,14 +349,13 @@ class Workspace {
 			// full-state op per save, so the newest state wins
 			const ops = content.ops ?? [];
 			const last = [...ops].reverse().find((o) => unpackState(o.payload) !== null);
-			const state =
-				(last && unpackState(last.payload)) ??
-				(content.snapshot ? unpackState(content.snapshot.state) : null);
+			const state = (last && unpackState(last.payload)) ?? (content.snapshot ? unpackState(content.snapshot.state) : null);
 			if (!state) {
-				// an empty project (created, first save failed): fall into a live edit session
-				// instead of a dead workspace — the next save creates the first op
-				this.storage = 'cloud';
+				// an empty project (created, first save failed): a live session, not a dead one —
+				// the base is the project's head so the next save appends cleanly
 				this.projectId = content.id;
+				this.cloudBaseSeq = content.seq;
+				this.conflict = null;
 				const summary = this.projects.find((p) => p.id === content.id);
 				this.projectName = summary?.name ?? content.id;
 				this.format = 'dbml';
@@ -301,8 +367,9 @@ class Workspace {
 				this.saveState = 'saved';
 				return;
 			}
-			this.storage = 'cloud';
 			this.projectId = content.id;
+			this.cloudBaseSeq = content.seq;
+			this.conflict = null;
 			const summary = this.projects.find((p) => p.id === content.id);
 			this.projectName = summary?.name ?? content.id;
 			this.format = state.format;
@@ -317,6 +384,8 @@ class Workspace {
 		const p = await getProject(id);
 		if (!p) return;
 		this.storage = 'local';
+		this.cloudBaseSeq = null;
+		this.conflict = null;
 		this.projectId = p.id;
 		this.projectName = p.name;
 		this.format = p.format;
@@ -332,11 +401,51 @@ class Workspace {
 	}
 
 	/**
-	 * A cloud project that cannot be opened (fetch failed, deleted elsewhere): keep the user
-	 * working — a fresh local session on the same name instead of a dead screen.
+	 * Resolves a save conflict (#156): 'server' reloads the head (the local state stays as a new
+	 * local project); 'mine' does the same explicitly. Both keep every version.
 	 */
+	async resolveConflict(pick: 'server' | 'mine') {
+		const cloudSeq = this.conflict?.cloudSeq;
+		const id = this.projectId;
+		if (!id) return;
+		const name = this.projectName;
+		const snap = {
+			id: `${id}-mine-${Date.now()}`,
+			name: `${name} (my version)`,
+			format: this.format,
+			text: this.text,
+			erd: this.erd,
+			updatedAt: Date.now()
+		};
+		if (pick === 'mine') {
+			// the local copy IS where the user stays: no openProject (that would load the cloud
+			// or a stale local id), just refresh the list from local storage
+			this.conflict = null;
+			this.storage = 'local';
+			this.cloudBaseSeq = null;
+			this.projectId = snap.id;
+			this.projectName = snap.name;
+			await saveProject(snap);
+			this.saveState = 'saved';
+			await this.refreshProjects();
+			return;
+		}
+		// 'server': the local state is kept as a copy first, then the head is reloaded.
+		// conflict is cleared BEFORE openProject — openProject re-saves when it sees
+		// 'conflict', which would append the local text on top of the server head.
+		await saveProject(snap);
+		this.conflict = null;
+		this.saveState = 'saved';
+		if (this.storage === 'cloud' && this.cloudAvailable && cloudSeq !== undefined) {
+			this.cloudBaseSeq = cloudSeq;
+		}
+		await this.openProject(id);
+	}
+
+	/** A cloud project that cannot be opened (fetch failed, deleted elsewhere): a local session. */
 	async #fallbackAfterCloudFailure(id: string) {
 		this.storage = 'local';
+		this.cloudBaseSeq = null;
 		this.projectId = newId();
 		this.projectName = this.projects.find((p) => p.id === id)?.name ?? id;
 		this.format = 'dbml';
@@ -349,8 +458,14 @@ class Workspace {
 	}
 
 	async newProject(name = 'Untitled', format = 'dbml', text = BLANK, erd: ErdDoc | null = null) {
+		if (this.saveState === 'conflict') {
+			this.error = 'resolve the server-version conflict first (project menu)';
+			return;
+		}
 		if (this.saveState === 'unsaved') await this.saveNow();
 		this.projectId = newId();
+		this.cloudBaseSeq = null;
+		this.conflict = null;
 		this.projectName = name;
 		this.format = format;
 		this.text = text;

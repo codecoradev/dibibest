@@ -221,6 +221,31 @@ pub fn ownership_the_creator_is_listed_and_nothing_leaks_across_owners<S: Store>
     assert!(s.projects_of("someone-else").unwrap().is_empty());
 }
 
+pub fn append_checked_guards_the_head_and_answers_retries<S: Store>(s: &S) {
+    s.create_project("a", 1).unwrap();
+    // current base appends
+    let first = s
+        .append_checked("local", "a", 0, op("k1", "u", "x"))
+        .unwrap();
+    assert_eq!(first.seq, 1);
+    // stale base is refused with the current head
+    assert!(matches!(
+        s.append_checked("local", "a", 0, op("k2", "u", "y")),
+        Err(StoreError::StaleBase { cloud_seq: 1 })
+    ));
+    // a retry of the durable op is answered with its original seq whatever the base
+    let again = s
+        .append_checked("local", "a", 0, op("k1", "u", "x"))
+        .unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.seq, 1);
+    // the right base appends on top
+    let second = s
+        .append_checked("local", "a", 1, op("k2", "u", "y"))
+        .unwrap();
+    assert_eq!(second.seq, 2);
+}
+
 pub fn the_same_id_for_two_owners_is_two_projects_and_no_cross_access<S: Store>(s: &S) {
     // the trait's create makes `local` projects; the second owner needs the adapter method, so
     // this case pins that `local` projects are invisible under another owner's name
@@ -278,6 +303,7 @@ macro_rules! store_contract {
             a_snapshot_ahead_of_the_log_or_not_newer_is_refused,
             a_snapshot_never_changes_the_log,
             a_snapshot_plus_the_log_after_it_restores_the_state,
+            append_checked_guards_the_head_and_answers_retries,
             ownership_the_creator_is_listed_and_nothing_leaks_across_owners,
             the_same_id_for_two_owners_is_two_projects_and_no_cross_access,
             delete_removes_the_log_and_the_snapshots_and_then_the_project_is_unknown

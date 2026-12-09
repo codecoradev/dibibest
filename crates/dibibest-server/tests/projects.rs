@@ -183,6 +183,44 @@ async fn a_project_is_created_listed_opened_and_owned() {
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     assert_eq!(body["duplicate"], true);
 
+    // optimistic concurrency (#157): a stale baseSeq is refused with the current head
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/projects/my-schema/ops",
+        Some(&cookie),
+        Some(r#"{ "key": "k-stale", "payload": "{}", "baseSeq": 0 }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "stale-base");
+    let head = body["cloudSeq"].as_u64().unwrap();
+
+    // the current baseSeq appends fine
+    let (status, body) = json_request(
+        &app,
+        "POST",
+        "/projects/my-schema/ops",
+        Some(&cookie),
+        Some(format!(
+            r#"{{ "key": "k-current", "payload": "{{}}", "baseSeq": {head} }}"#
+        )),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["cloudSeq"], head + 1);
+
+    // no baseSeq keeps the unconditional MCP-style append
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/projects/my-schema/ops",
+        Some(&cookie),
+        Some(r#"{ "key": "k-nobase", "payload": "{}" }"#.into()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+
     // the owner deletes it, and the id is free again
     let (status, _) =
         json_request(&app, "DELETE", "/projects/my-schema", Some(&cookie), None).await;

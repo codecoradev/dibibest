@@ -37,6 +37,9 @@ impl Store for Tmp {
     fn append(&self, o: &str, p: &str, op: OpInput) -> Result<Appended> {
         self.store.append(o, p, op)
     }
+    fn append_checked(&self, o: &str, p: &str, b: u64, op: OpInput) -> Result<Appended> {
+        self.store.append_checked(o, p, b, op)
+    }
     fn ops_after(&self, o: &str, p: &str, a: u64, l: usize) -> Result<Vec<StoredOp>> {
         self.store.ops_after(o, p, a, l)
     }
