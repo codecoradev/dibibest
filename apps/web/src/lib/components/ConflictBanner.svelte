@@ -8,6 +8,16 @@
 	let showCompare = $state(false);
 	let compareError = $state<string | null>(null);
 
+	// the compare state must not leak into the NEXT conflict: when the banner clears (resolved,
+	// or a new conflict with a different seq), everything is reset and re-read on demand
+	$effect(() => {
+		if (ws.saveState !== 'conflict') {
+			serverText = null;
+			showCompare = false;
+			compareError = null;
+		}
+	});
+
 	async function loadServerText() {
 		if (!ws.projectId) return;
 		serverText = null;
