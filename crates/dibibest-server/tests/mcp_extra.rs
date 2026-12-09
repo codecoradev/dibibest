@@ -678,7 +678,7 @@ async fn a_notification_logs_its_method_and_a_refusal_is_a_warning() {
                                     // land just after the response future resolves, so poll the buffer briefly instead of
                                     // reading it once (CI flake: left 1, right 2)
     let mut mine: Vec<String> = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..250 {
         let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         mine = log
             .lines()
