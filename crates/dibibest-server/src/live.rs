@@ -20,7 +20,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use dibibest_store::SqliteStore;
-use dibibest_store::Store;
 use frames::{ClientFrame, RejectCode, ServerFrame};
 use futures_util::{SinkExt, StreamExt};
 use gate::Actor;
