@@ -144,6 +144,12 @@ pub trait Store: Send + Sync {
     fn projects_of(&self, owner: &str) -> Result<Vec<ProjectSummary>>;
     /// True when `owner` may read and write `project`: it exists and is theirs.
     fn owner_is(&self, owner: &str, project: &str) -> bool;
+    /// Every snapshot of the project, oldest first (the version boundaries) — metadata only,
+    /// without the state blobs.
+    fn snapshots_of(&self, owner: &str, project: &str) -> Result<Vec<Snapshot>>;
+    /// The newest snapshot at or before `seq`, state included (for replay). `None` before the
+    /// first snapshot.
+    fn latest_snapshot_at(&self, owner: &str, project: &str, seq: u64) -> Result<Option<Snapshot>>;
     /// Creates a project owned by `owner`, titled `title`. `AlreadyExists` when this owner holds
     /// the id already (another owner's id is a different project).
     fn create_project_for(
